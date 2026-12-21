@@ -1,0 +1,11 @@
+config.json
+**/config.json
+out/
+**/out/
+*.keystore
+*.jks
+*.apk
+*.aac
+*.log
+secrets/
+.DS_Store

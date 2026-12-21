@@ -1,0 +1,1010 @@
+package io.github.jinzechen.museisland
+
+import android.content.Context
+import android.content.Intent
+import android.graphics.Bitmap
+import android.graphics.Rect
+import android.graphics.Region
+import android.os.Build
+import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.service.voice.VoiceInteractionSession
+import android.util.Log
+import android.view.Gravity
+import android.view.HapticFeedbackConstants
+import android.view.MotionEvent
+import android.view.View
+import android.view.WindowManager
+import android.widget.Button
+import android.widget.FrameLayout
+import android.widget.LinearLayout
+import android.widget.TextView
+
+/**
+ * 长按电源键的原生助理页（ 集成，B 套）。
+ *
+ * 官网 WebView 藏后台继续通话（INVISIBLE、绝不 onPause），前面是原生
+ * 页。结构上分四件，彼此不许挤：[IslandPanel]（助手、唯一对话流、能量
+ * 条、动作、输入，elevation 8）、[IslandCallDock]（独立通话坞，锚底
+ * 78dp，elevation 24，不在面板树里，内容多长都顶不走它）、整屏光圈
+ * （elevation 40，不吃触摸）、笔圈层（elevation 0，不许 bringToFront，
+ * 残留了也盖不住坞）。键盘只动一个数：同一个 ime/nav 同时喂面板和坞，
+ * 网页卡的底部内缩也跟着这个数走，坞永远不压官网输入框。
+ *
+ * 谁在场只有一个主人：Surface 单状态机（第 2 段），入口全走它一扇门， 
+ * 本类只提供每个状态的进出样子。关闭分三种（Allfather MIT 的分工）：明确点挂断才断通话；点外面/系统
+ * 藏窗只是收起，通话转岛继续；通话自己结束，页面延迟自关。收起照
+ * Buddy：点外面等 350ms 防返回手势误收，先查岛接得住再收。
+ *
+ * 发送全走 [SendQueue]：落盘才有气泡，官网对话里出现带尾巴的新消息
+ * 才翻已送达，未知原样说未知。字幕只有一个主人：页面在场岛只留常态
+ * （[IslandGate]），收起岛才接管，笔圈和选文件期间岛整颗隐身。
+ */
+class AssistantSession(ctx: Context) : VoiceInteractionSession(ctx) {
+    private val h = Handler(Looper.getMainLooper())
+    private var outer: FrameLayout? = null
+    private var panel: IslandPanel? = null
+    private var dock: IslandCallDock? = null
+    private var glow: IslandEdgeGlowView? = null
+    private var webBackdrop: View? = null
+    private var webEnergy: WaveformView? = null
+    private var selfShowing = false        // 本实例在不在场（companion 的 showing 分不清新旧实例）
+    private var cropReturn = SurfaceState.PANEL   // 圈选退了回哪，状态机进圈选时记
+    private var cropExitBySurface = false  // 状态机正在拆圈选，控制器恢复回调别再触发一次转移
+    private var baselineCaptionId = ""     // 唤醒时上一通的最后一条，不许它上屏
+
+    private var shownAt = 0L
+    private var round = 0
+    private var lastLoadingLog = ""
+    private var prevInCall = false
+    private var lastInteractAt = 0L
+    private var collapseBlockAt = 0L
+    private var analyzingSince = 0L
+    private var hideReason = "system"
+    private val deliveredSeen = HashSet<String>()
+    private val queueShown = HashSet<String>()
+
+    private val autoHide = Runnable {
+        if (!IslandState.inCallNow && !IslandPhase.callIntent) {
+            Log.i(TAG, "auto hide (idle, no call)"); hideReason = "idle"
+            Surface.go(SurfaceState.ISLAND, "十分钟没人碰")
+        } else Log.i(TAG, "auto hide skipped, call alive")
+    }
+
+    private fun armAutoHide() { h.removeCallbacks(autoHide); h.postDelayed(autoHide, 600000) }
+
+    private val tick = object : Runnable {
+        override fun run() {
+            refresh()
+            h.postDelayed(this, 400)
+        }
+    }
+
+    private fun dp(v: Int): Int = (v * context.resources.displayMetrics.density).toInt()
+
+    /** 本地说明进唯一对话流。mine 的旧调用现在全走队列，这里只剩说明。 */
+    private fun addMsg(text: String, mine: Boolean = false) {
+        val p = panel ?: return
+        if (text.trim().isEmpty()) return
+        if (mine) p.chat.addUser(text) else p.chat.addNotice(text)
+    }
+
+    // ---------- 页面 ----------
+    override fun onCreateContentView(): View {
+        val ctx = context
+        WebCapsule.get(ctx).start()
+        SendQueue.init(ctx)
+        try {
+            val w = window?.window
+            // 音量键钉媒体声道：模式被 Chromium 顶回通话态的那几秒里，
+            // 按音量键也不该弹出通话声道的小电话
+            w?.setVolumeControlStream(android.media.AudioManager.STREAM_MUSIC)
+            w?.setBackgroundDrawable(android.graphics.drawable.ColorDrawable(0))
+            w?.setDimAmount(0f)
+            w?.attributes = w.attributes?.apply { windowAnimations = 0 }
+            w?.setFlags(
+                WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
+                    WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH,
+                WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
+                    WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH)
+            @Suppress("DEPRECATION")
+            w?.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_NOTHING)
+            // 整屏光圈的地基：边到边、挖孔区也画、系统栏不加对比度遮罩
+            try {
+                w?.statusBarColor = 0; w?.navigationBarColor = 0
+                if (Build.VERSION.SDK_INT >= 29) {
+                    w?.isStatusBarContrastEnforced = false
+                    w?.isNavigationBarContrastEnforced = false
+                }
+                if (Build.VERSION.SDK_INT >= 30) {
+                    w?.setDecorFitsSystemWindows(false)
+                    w?.attributes = w.attributes?.apply {
+                        layoutInDisplayCutoutMode =
+                            WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+                    }
+                }
+            } catch (e: Exception) { RunLog.w("光圈", "窗口边到边参数没设上：" + e.message) }
+        } catch (e: Exception) { Log.w(TAG, "window flags", e) }
+        installOutsideTouch()
+
+        val root = FrameLayout(ctx)
+        outer = root
+        val p = IslandPanel(ctx, PanelActions(
+            onCollapse = {
+                RunLog.i("按钮", "你点了收起 | 通话=" + WebCapsule.get(ctx).callStageName())
+                collapse("button")
+            },
+            onWeb = {
+                RunLog.i("按钮", "你点了网页 | 健康=" + WebCapsule.get(ctx).pageHealthReason())
+                Surface.go(SurfaceState.WEB, "点了网页")
+            },
+            onCrop = {
+                RunLog.i("按钮", "你点了圈选分析 | 通话=" + IslandState.inCallNow)
+                Surface.go(SurfaceState.CROP, "圈选按钮")
+            },
+            onAnalyzeWindow = {
+                RunLog.i("按钮", "你点了看当前窗口 | " + AssistCapture.describe())
+                analyze(null)
+            },
+            onExtract = { extractText() },
+            onToggleRecording = { toggleRecording() },
+            onLog = {
+                RunLog.i("按钮", "你点了日志 | 通话=" + WebCapsule.get(ctx).callStageName())
+                // 单实例第一道闸就在状态机：已经在日志态，连点直接忽略
+                Surface.go(SurfaceState.LOG, "点了日志")
+            },
+            onPlus = {
+                // 加号直起系统原生选择器（第 3 段）：不跳网页，选完后台经
+                // 已登录页面发送。隐身走状态机 PICKER，通话不断不静音
+                RunLog.i("按钮", "你点了加号，我直起原生文件选择器，不进网页 | 通话=" +
+                    IslandState.inCallNow)
+                if (!FilePickerActivity.showNative(ctx))
+                    addMsg("系统文件选择器没拉起来，你再点一次加号试试。通话没受影响。")
+            },
+            onSend = { text -> sendTyped(text) },
+            onRetryBanner = {
+                RunLog.i("按钮", "你点了立刻再试一次 | 阶段=" + WebCapsule.get(ctx).callStageName())
+                shownAt = System.currentTimeMillis()
+                WebCapsule.get(ctx).retryNow()
+            },
+            onInteract = { lastInteractAt = System.currentTimeMillis(); armAutoHide() }
+        )); panel = p
+        val d = IslandCallDock(ctx, DockActions(
+            onHold = { toggleHold() },
+            onMute = { toggleMute() },
+            onHangUp = { hangUp() },
+            onExpand = {
+                // 坞身点击或上滑回长按页（15:49 那个「只剩坞、没回路」的补法）
+                if (Surface.current == SurfaceState.WEB) {
+                    RunLog.i("按钮", "你从通话坞回长按页 | 通话=" + IslandState.inCallNow)
+                    Surface.go(SurfaceState.PANEL, "通话坞展开")
+                }
+            },
+            onSwipeUp = {
+                // 收起不抢返回（用户定的）：两边边缘往里都是返回，收起成岛
+                // 靠点面板外面，或者从坞上滑这一记
+                RunLog.i("按钮", "你从通话坞上滑，收起成岛 | 状态=" + Surface.current +
+                    " 通话=" + IslandState.inCallNow)
+                collapse("swipe-up")
+            },
+            onInteract = { lastInteractAt = System.currentTimeMillis(); armAutoHide() }
+        )); dock = d
+        val g = IslandEdgeGlowView(ctx); glow = g
+        g.elevation = dp(40).toFloat()   // 光在最上，不吃触摸；圈选层后来加也压不过坞和它
+        // 网页态的底和能量条:面板隐身时能量条跟着没了、网页和坞之间
+        // 露桌面(真机图)。深色底铺满,能量条独立一条坐在
+        // 坞上方,跟面板里那条共用 WaveformView 的历史和真电平,不是
+        // 假动画;网页下沿在 insets 里让出它的条带,不互相盖
+        val backdrop = View(ctx).apply {
+            setBackgroundColor(0xFF101014.toInt()); visibility = View.INVISIBLE
+        }
+        webBackdrop = backdrop
+        root.addView(backdrop, FrameLayout.LayoutParams(-1, -1))
+        root.addView(p)
+        root.addView(d)
+        val we = WaveformView(ctx).apply {
+            visibility = View.INVISIBLE; elevation = dp(26).toFloat()
+        }
+        webEnergy = we
+        root.addView(we)
+        root.addView(g, FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
+        registerPickerHook()
+        Surface.logSink = { RunLog.i("唤醒", "界面状态 " + it) }
+        Surface.host = surfaceHost
+        // 网页态没有返回/收起文字了，边缘手势和返回键从 WebView 那边报到这里
+        WebCapsule.get(ctx).onWebGesture = { action ->
+            h.post {
+                if (Surface.current != SurfaceState.WEB) return@post
+                when (action) {
+                    EdgeGestures.Action.BACK_TO_PANEL ->
+                        Surface.go(SurfaceState.PANEL, "网页边缘手势/返回")
+                    EdgeGestures.Action.COLLAPSE -> collapse("edge-gesture")
+                }
+            }
+        }
+        installFocusWatch(root)
+        p.applyInsets(0, 0, 0); d.applyInsets(0, 0)
+        p.avatar.setClip(AvatarClip.IDLE)
+        var lastInsetsKey = ""
+        root.setOnApplyWindowInsetsListener { v, insets ->
+            var ime = 0; var nav = 0
+            try {
+                if (Build.VERSION.SDK_INT >= 30) {
+                    ime = insets.getInsets(android.view.WindowInsets.Type.ime()).bottom
+                    nav = insets.getInsets(android.view.WindowInsets.Type.navigationBars()).bottom
+                } else @Suppress("DEPRECATION") { nav = insets.systemWindowInsetBottom }
+            } catch (ignored: Exception) {}
+            p.applyInsets(v.height, ime, nav)
+            d.applyInsets(ime, nav)
+            webEnergy?.layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT, dp(PanelMetrics.WEB_ENERGY_H_DP)).apply {
+                gravity = android.view.Gravity.BOTTOM
+                leftMargin = dp(20); rightMargin = dp(20)
+                bottomMargin = PanelMetrics.bottomBase(ctx, ime, nav) +
+                    dp(PanelMetrics.DOCK_BOTTOM_DP + PanelMetrics.DOCK_H_DP + 6)
+            }
+            // 网页卡内缩到坞上方，键盘起来跟着同一对 insets 走
+            WebCapsule.get(ctx).setWebBottomInset(
+                PanelMetrics.bottomBase(ctx, ime, nav) +
+                    dp(PanelMetrics.DOCK_BOTTOM_DP + PanelMetrics.DOCK_H_DP + 6 + PanelMetrics.WEB_ENERGY_H_DP + 6))
+            val ikey = "$ime/$nav/" + v.height
+            if (ikey != lastInsetsKey) {
+                lastInsetsKey = ikey
+                RunLog.i("布局", "insets 实数 nav=" + nav + "px ime=" + ime + "px 屏高=" +
+                    v.height + " bottomBase=" + PanelMetrics.bottomBase(ctx, ime, nav) +
+                    " 坞底距=" + (PanelMetrics.bottomBase(ctx, ime, nav) + dp(PanelMetrics.DOCK_BOTTOM_DP)) +
+                    " 网页下内缩=" + (PanelMetrics.bottomBase(ctx, ime, nav) +
+                    dp(PanelMetrics.DOCK_BOTTOM_DP + PanelMetrics.DOCK_H_DP + 6 + PanelMetrics.WEB_ENERGY_H_DP + 6)))
+            }
+            insets
+        }
+        SendQueue.listener = { bubbles -> renderQueue(bubbles) }
+        renderQueue(SendQueue.bubbles())
+        return root
+    }
+
+    // ---------- 触摸：面板并上坞，底下 App 还能滚 ----------
+    override fun onComputeInsets(outInsets: Insets) {
+        super.onComputeInsets(outInsets)
+        try {
+            outInsets.touchableInsets = Insets.TOUCHABLE_INSETS_REGION
+            val region = Region()
+            val cropRegion = penCrop.touchableRegion()
+            if (Surface.current == SurfaceState.CROP && cropRegion != null) {
+                region.set(cropRegion)   // 圈选态只有笔迹，坞不在场也不吃触摸
+            } else if (Surface.current == SurfaceState.WEB) {
+                // 网页态会话只剩坞吃触摸，岛和坞之间整块都归网页
+                dock?.let { region.set(it.boundsInParent()) }
+            } else if (Surface.current != SurfaceState.PANEL) {
+                // 岛/日志/选择器：会话已经让开，触摸区空着
+            } else {
+                val p = panel
+                if (p != null && p.width > 0) {
+                    region.set(p.boundsInParent())
+                    dock?.let { region.union(it.boundsInParent()) }
+                } else {
+                    val dm = context.resources.displayMetrics
+                    region.set(0, (dm.heightPixels * 0.30).toInt(), dm.widthPixels, dm.heightPixels)
+                }
+            }
+            outInsets.touchableRegion.set(region)
+            outInsets.contentInsets.set(0, 0, 0, 0)
+        } catch (e: Exception) { Log.w(TAG, "computeInsets", e) }
+    }
+
+    /** 点面板外面：350ms 后再收，防返回/边缘手势误收（Buddy 的骨架）。 */
+    private fun installOutsideTouch() {
+        try {
+            val w = window?.window ?: return
+            val orig = w.callback ?: return
+            if (orig is OutsideCallback) return
+            w.callback = OutsideCallback(orig) {
+                if (!showing || Surface.current != SurfaceState.PANEL) return@OutsideCallback
+                val at = System.currentTimeMillis()
+                Log.i(TAG, "outside touch, collapse in 350ms unless gesture continues")
+                h.postDelayed({
+                    if (lastInteractAt <= at && showing) collapse("outside")
+                }, 350)
+            }
+        } catch (e: Exception) { Log.w(TAG, "outside touch", e) }
+    }
+
+    private class OutsideCallback(
+        private val d: android.view.Window.Callback,
+        private val onOutside: () -> Unit
+    ) : android.view.Window.Callback by d {
+        override fun dispatchTouchEvent(event: MotionEvent): Boolean {
+            if (event.actionMasked == MotionEvent.ACTION_OUTSIDE) onOutside()
+            return d.dispatchTouchEvent(event)
+        }
+    }
+
+    // ---------- 收起 / 挂断 / 自终 ----------
+    private fun islandCanCatch(): Boolean =
+        IslandAccessibilityService.instance != null
+
+    private fun collapse(why: String) {
+        val now = System.currentTimeMillis()
+        if ((IslandState.inCallNow || IslandPhase.callIntent) && !islandCanCatch() &&
+            now - collapseBlockAt > 3000) {
+            collapseBlockAt = now
+            addMsg("灵动岛还没准备好，我先不收，免得通话没地方去。你再点一次收起我就收。")
+            RunLog.w("唤醒", "收起被拦下：岛还没准备好，通话不能收进虚空 | 原因=" + why)
+            return
+        }
+        hideReason = "collapse-" + why
+        RunLog.i("唤醒", "收起，通话转岛继续 | 原因=" + why + " 通话=" + IslandState.inCallNow +
+            " 意图=" + IslandPhase.callIntent + " 层数=" + (outer?.childCount ?: 0))
+        // 状态机先拆当前状态（圈选撤层/网页回屏外）再藏会话。只 hide 不
+        // finish，WebView 热着，下次长按是热启动
+        Surface.go(SurfaceState.ISLAND, "收起:" + why)
+    }
+
+    /** 三键逻辑在 CallControls（整屏通话页共用），这里只说长按页怎么收场。 */
+    private val callUi = object : CallControls.Ui {
+        override fun tell(msg: String) { addMsg(msg) }
+        override fun syncDock() { dock?.syncFromPhase() }
+        override fun onEnded() {
+            hideReason = "hangup"
+            h.postDelayed({ if (showing) Surface.go(SurfaceState.ISLAND, "挂断回执到了") }, 650)
+        }
+        override fun onHangUpFailed() {
+            // 通话还连着：页面不许关，把网页露出来，官网自己的挂断钮就在那层里
+            hideReason = "hangup-failed"
+            try {
+                android.widget.Toast.makeText(context,
+                    "没挂断，通话还连着——网页露出来了，点官网的挂断钮",
+                    android.widget.Toast.LENGTH_LONG).show()
+            } catch (ignored: Exception) {}
+            Surface.go(SurfaceState.WEB, "挂断没回执，亲手挂")
+        }
+    }
+
+    private fun hangUp() {
+        if (Surface.current == SurfaceState.CROP)
+            Surface.go(cropReturn, "挂断前先退圈选")
+        CallControls.hangUp(context, callUi)
+    }
+
+    private fun toggleHold() = CallControls.toggleHold(context, callUi)
+    private fun toggleMute() = CallControls.toggleMute(context, callUi)
+
+    // ---------- 单状态机的宿主：每个状态进出时界面长什么样，全在这里 ----------
+
+    /**
+     * 状态机只管顺序（先关旧、再开新、同状态忽略），这份宿主管每个状态
+     * 的样子。每个 enter 都把面板/坞/光的可见性整套摆一遍，不读上一个
+     * 状态留下了什么——漏记一个就叠一层，这正是要根除的写法。
+     *
+     * 对网页只许挪位置、改可见性、改可聚焦性（revealWeb/hideForNative
+     * 内部就是这三件事），不 onPause、不重载、不动音频。通话中开任何
+     * 界面都不动音频链路，本地 TTS 和识别器的闸在第 1 段那边。
+     */
+    private val surfaceHost = object : SurfaceMachine.Effects {
+        override fun exit(state: SurfaceState, to: SurfaceState, why: String) {
+            when (state) {
+                SurfaceState.PANEL -> hideKeyboard()
+                SurfaceState.WEB -> WebCapsule.get(context).hideForNative()
+                SurfaceState.CROP -> {
+                    // 控制器退出时会回调 restorePageChromeAfterCrop。这次是
+                    // 状态机在拆它、目标状态马上自己摆界面，回调别再触发转移
+                    cropExitBySurface = true
+                    try { penCrop.exit("状态机:" + why) } finally { cropExitBySurface = false }
+                    penCrop.sweepOrphans("出圈选自检")
+                }
+                SurfaceState.LOG -> LogViewerActivity.closeFromSurface(why)
+                SurfaceState.PICKER, SurfaceState.ISLAND -> {}
+            }
+        }
+
+        override fun enter(state: SurfaceState, from: SurfaceState, why: String): Boolean =
+            when (state) {
+                SurfaceState.ISLAND -> {
+                    IslandGate.setTempHidden(false, "回岛上:" + why)
+                    if (selfShowing) hide()   // onHide 收尾（网页回屏外、岛接管、停 tick）
+                    true
+                }
+                SurfaceState.PANEL -> {
+                    if (!selfShowing) false else {
+                        WebCapsule.get(context).hideForNative()
+                        glow?.amplitudeScale = 1f
+                        panel?.visibility = View.VISIBLE
+                        dock?.visibility = View.VISIBLE
+                        glow?.visibility = View.VISIBLE
+                        webBackdrop?.visibility = View.INVISIBLE
+                        webEnergy?.visibility = View.INVISIBLE
+                        IslandGate.setPagePresent(true, "长按页在场:" + why)
+                        IslandGate.setTempHidden(false, "长按页在场:" + why)
+                        outer?.requestLayout(); true
+                    }
+                }
+                SurfaceState.WEB -> {
+                    if (!selfShowing) false else {
+                        // 岛和坞之间整块是网页：面板、光、字幕、电平全退，
+                        // 返回/收起的文字没了，边缘手势和坞是回路
+                        panel?.visibility = View.INVISIBLE
+                        glow?.visibility = View.INVISIBLE
+                        dock?.visibility = View.VISIBLE
+                        webBackdrop?.visibility = View.VISIBLE
+                        webEnergy?.visibility = View.VISIBLE   // 通话中看网页,能量条亮着跟真电平走
+                        IslandGate.setPagePresent(true, "网页态岛留常态:" + why)
+                        IslandGate.setTempHidden(false, "网页态:" + why)
+                        val wc = WebCapsule.get(context)
+                        wc.revealWeb()
+                        RunLog.i("网页", "网页态：岛和坞之间整块是网页，通话没动 | 健康=" +
+                            wc.pageHealthReason())
+                        outer?.requestLayout(); true
+                    }
+                }
+                SurfaceState.CROP -> {
+                    if (!selfShowing) false else {
+                        cropReturn = if (from == SurfaceState.WEB) SurfaceState.WEB
+                            else SurfaceState.PANEL
+                        // 隐身清单（面板、坞、岛、光、键盘）在控制器和宿主
+                        // 接口里，顺序是先隐身再现截，这里不重复排
+                        penCrop.open(why)
+                    }
+                }
+                SurfaceState.LOG -> openLogPage(why)
+                SurfaceState.PICKER -> {
+                    hideReason = "file-picker"
+                    if (selfShowing) hide()   // 选择器已经起成功才走到这，见 FilePickerActivity
+                    true
+                }
+            }
+    }
+
+    private fun hideKeyboard() {
+        try {
+            val imm = context.getSystemService(Context.INPUT_METHOD_SERVICE)
+                as android.view.inputmethod.InputMethodManager
+            outer?.windowToken?.let { imm.hideSoftInputFromWindow(it, 0) }
+        } catch (ignored: Exception) {}
+    }
+
+    /**
+     * 日志独占一屏。顺序照选文件那条验过的路：页面起成功了会话才让开，
+     * 起失败什么都别藏，状态机会退回长按页。日志页关的时候（返回/关闭）
+     * 它自己带恢复标志把会话叫回来，不截图、不拨号、不重载。离开是关闭
+     * 页面，日志文件一个字节不动。
+     */
+    private fun openLogPage(why: String): Boolean {
+        if (!LogViewerActivity.guard.tryOpen()) {
+            RunLog.i("按钮", "日志页已经开着，这次不叠新的 | why=" + why)
+        } else {
+            try {
+                context.startActivity(Intent(context, LogViewerActivity::class.java)
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or
+                        Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP))
+            } catch (e: Exception) {
+                LogViewerActivity.guard.closed()
+                RunLog.w("按钮", "日志页没拉起来：" + e.message)
+                addMsg("日志页没拉起来（" + e.message + "）。日志文件还在，没丢。")
+                return false
+            }
+        }
+        hideReason = "log"
+        if (selfShowing) hide()   // 助理窗压着 Activity，不让开日志就只能露半截
+        return true
+    }
+
+    // ---------- 送达队列上屏 ----------
+    private fun renderQueue(bubbles: List<SendQueue.Bubble>) {
+        val p = panel ?: return
+        val ids = HashSet<String>()
+        // 气泡跨唤醒保留（第 3 段）：未送达的永远在，已送达的留最近 12 条，
+        // 不再按唤醒时刻把它们挡在门外（s1 就是这么没的）
+        val deliveredKeep = bubbles.filter { it.state == SendQueue.State.DELIVERED }
+            .takeLast(12).map { it.id }.toHashSet()
+        for (b in bubbles) {
+            if (b.state == SendQueue.State.DELIVERED && b.id !in deliveredKeep) continue
+            ids.add(b.id); queueShown.add(b.id)
+            p.chat.addUser(b.id, b.display)
+            p.chat.setQueueImage(b.id, b.imageFile)   // 截到什么就展示什么
+            p.chat.markQueue(b.id, b.human)   // 人话原样，状态挂图上或图下
+            val acts = ArrayList<Pair<String, () -> Unit>>()
+            if (b.canRetry) acts.add((if (b.state == SendQueue.State.UNKNOWN)
+                "重发（先对账）" else "重发") to {
+                RunLog.i("按钮", "你点了重发 | act=" + b.id + " 状态=" + b.state)
+                SendQueue.retry(b.id) { human -> h.post { addMsg(human) } }
+            })
+            if (b.canSkip) acts.add("跳过这条" to {
+                RunLog.i("按钮", "你点了跳过 | act=" + b.id); SendQueue.skip(b.id)
+            })
+            if (b.canClearAttachment) acts.add("一键清理输入区附件" to {
+                RunLog.i("按钮", "你点了一键清理输入区附件 | act=" + b.id)
+                SendQueue.clearComposerAttachments { human -> h.post { addMsg(human) } }
+            })
+            if (b.canRetry) acts.add("打开网页自己发" to { Surface.go(SurfaceState.WEB, "队列里点打开网页自己发") })
+            if (b.canDelete && b.state != SendQueue.State.SENDING) acts.add("删掉" to {
+                RunLog.i("按钮", "你删了一条队列 | act=" + b.id + " 状态=" + b.state)
+                SendQueue.delete(b.id)
+            })
+            p.chat.setQueueActions(b.id, acts)
+            // 分析态只在真发送时点亮，排队时不假装在分析
+            if (b.state == SendQueue.State.SENDING &&
+                (b.source == SendQueue.Source.ANALYZE || b.source == SendQueue.Source.CROP)) {
+                if (analyzingSince == 0L) analyzingSince = System.currentTimeMillis()
+                IslandPhase.analyzingUntil = System.currentTimeMillis() + 20000
+            }
+            if (b.state == SendQueue.State.DELIVERED && deliveredSeen.add(b.id))
+                IslandPhase.textSentAt = System.currentTimeMillis()
+        }
+        // 删掉/清掉的条目从流里走
+        val live = ids
+        for (id in queueShown.toList()) if (id !in live) {
+            p.chat.removeEntry(id); queueShown.remove(id)
+        }
+    }
+
+    private fun sendTyped(text: String) {
+        val p = panel ?: return
+        val inp = p.input
+        lastInteractAt = System.currentTimeMillis()
+        val composing = android.view.inputmethod.BaseInputConnection
+            .getComposingSpanStart(inp.text) >= 0
+        RunLog.i("按钮", "你点了发送，" + text.length + " 个字 | 组字中=" + composing +
+            " 通话中=" + IslandState.inCallNow + " 框里=" + inp.text.length + "字")
+        SendQueue.enqueueTyped(text) { b ->
+            if (b == null) {
+                addMsg("这句话没存上盘，原文还留在输入框里，没丢。你再点一次发送试试。")
+                return@enqueueTyped
+            }
+            if (inp.text.toString().trim() == text) inp.setText("")
+            RunLog.i("送达", "输入框清空后 | act=" + b.id + " 剩下=" + inp.text.length + "字")
+        }
+    }
+
+    // ---------- 窗口分析 / 文字 ----------
+    /**
+     * 看当前窗口必须现截（第 3 段）。60 秒放行线删了，唤醒截图再新鲜
+     * 也不进发送链——它没隐身过，岛大概率就在图里。隐身清单照干净截法：
+     * 整个会话根视图 INVISIBLE（面板、坞、光全在里面）、岛临时隐身、
+     * 键盘收掉、等合成器画完，网页在屏外。图和控件树一次捕获绑死，
+     * 截到的图以缩略图气泡进对话流，送达状态挂在图上。
+     */
+    private fun analyze(crop: Rect?) {
+        // 两张拼一张(用户:截图不全了)。旧路只发隐身
+        // 后的干净原屏,岛和面板故意藏了——看底下应用是干净,可用户要
+        // 我看他正看到的界面时,我根本看不到自家界面,却像看得到一样。
+        // 现在上半是真全屏(岛、面板都在),下半是藏起自家后的原屏,
+        // 控件文字仍只认干净那次的同帧对账
+        AssistCapture.takeFullShot { full ->
+            stealthCapture("看窗口") { cap, err ->
+                if (cap == null) addMsg(err ?: "原屏没截下来，我没拿旧画面糊弄你。")
+                else if (full != null && crop == null) {
+                    val both = try {
+                        val out = android.graphics.Bitmap.createBitmap(
+                            maxOf(full.width, cap.bitmap.width),
+                            full.height + cap.bitmap.height + 8,
+                            android.graphics.Bitmap.Config.ARGB_8888)
+                        val c = android.graphics.Canvas(out)
+                        c.drawColor(android.graphics.Color.YELLOW)
+                        c.drawBitmap(full, 0f, 0f, null)
+                        c.drawBitmap(cap.bitmap, 0f, (full.height + 8).toFloat(), null)
+                        out
+                    } catch (e: Exception) { null }
+                    enqueueAnalysis(cap, crop, both ?: cap.bitmap,
+                        if (both != null) "这张图是两张拼的,中间有一条黄线分开:" +
+                            "上半是我眼睛看到的真全屏,助手的岛和长按面板都在里面;" +
+                            "下半是把App 自己的界面藏起来以后截的干净原屏。" +
+                            "下面读到的控件文字只对应下半那一屏。\n\n" else "")
+                } else enqueueAnalysis(cap, crop)
+            }
+        }
+    }
+
+    private fun stealthCapture(why: String,
+                               done: (AssistCapture.Capture?, String?) -> Unit) {
+        val root = outer
+        hideKeyboard()
+        IslandGate.setTempHidden(true, why + "隐身现截")
+        root?.visibility = View.INVISIBLE
+        var restored = false
+        fun restore() {
+            if (restored) return; restored = true
+            root?.visibility = View.VISIBLE
+            IslandGate.setTempHidden(false, why + "现截完成")
+            outer?.requestLayout()
+        }
+        // 两帧 + 180ms，跟圈选一个口径；键盘收起的动画也算在这段时间里
+        val go = Runnable {
+            AssistCapture.captureFresh(why) { cap, err -> restore(); done(cap, err) }
+        }
+        if (root != null) root.postOnAnimation { root.postOnAnimation {
+            h.postDelayed(go, 180) } }
+        else h.postDelayed(go, 180)
+        h.postDelayed({ restore() }, 6000)   // 截再慢也不许把人晾在隐身里
+    }
+
+    private fun enqueueAnalysis(cap: AssistCapture.Capture, crop: Rect?,
+                                bitmap: android.graphics.Bitmap = cap.bitmap,
+                                note: String = "") {
+        RunLog.i("分析", "分析进队列前 | 圈选=" + (crop != null) +
+            " 截图年龄=" + (System.currentTimeMillis() - cap.at) + "ms 应用=" + cap.pkg +
+            " 控件文字=" + cap.nodes.size + "条" +
+            (if (cap.treeDropped.isNotEmpty()) " 树丢了（" + cap.treeDropped + "）" else " 同帧同刻"))
+        SendQueue.enqueueAnalysis(bitmap, crop, cap.at, note + cap.treeText(crop),
+            cap.nodes.size) { b ->
+            if (b == null) addMsg("分析请求没存上盘，没发出去。你再点一次试试。")
+        }
+    }
+
+    /**
+     * 提取当前屏幕文字（用户   更正定版）。
+     *
+     * 不是录音转文字，那条整条推翻了：录音存档一段都不碰、不转写任何
+     * 录音、不装 sherpa。这里是点了才动、点了才提取当下那一屏——
+     * 现在不预提取任何文字，唤醒那份树也不认。走第 3 段现成的隐身
+     * 现截链（自有 UI 隐身、TreeDiag 只读当前可见页且排除自家、
+     * CapturePolicy 同帧对账），无障碍控件树优先，不做 OCR 猜字。
+     * 结果进对话流给用户看，长按或点复制钮能复制，想发给助手再点
+     * 发送钮。没读到就明说为什么，绝不拿旧树顶替。
+     */
+    private fun extractText() {
+        RunLog.i("分析", "你点了提取当前屏幕文字，我现在隐身读当下这一屏，" +
+            "不预提取、不拿旧树、不碰录音 | 通话=" + IslandState.inCallNow)
+        stealthCapture("提取屏幕文字") { cap, err ->
+            if (cap == null) {
+                addMsg(err ?: "这一屏没读成，我没拿旧的文字糊弄你。你再点一次试试。")
+                return@stealthCapture
+            }
+            val texts = ScreenTextPolicy.clean(cap.nodes.map {
+                ScreenTextPolicy.Line(it.text, it.rect.left, it.rect.top,
+                    it.rect.right, it.rect.bottom)
+            })
+            if (texts.isEmpty()) {
+                RunLog.i("分析", "屏幕文字没读到 | 应用=" + cap.pkg +
+                    " 节点=" + cap.nodes.size + " 树丢了=" + cap.treeDropped.ifEmpty { "否" })
+                panel?.chat?.addNoticeWithAction(
+                    (if (cap.treeDropped.isNotEmpty()) cap.treeDropped + "。"
+                     else "这一屏的控件树里没读到文字，可能全是图片或自绘界面。") +
+                        "图我倒是截到了，你可以让我只看图分析。",
+                    "分析当前窗口") { enqueueAnalysis(cap, null) }
+                return@stealthCapture
+            }
+            val snapshot = cap.treeText()
+            val n = cap.nodes.size
+            RunLog.i("分析", "屏幕文字读到了 | 应用=" + cap.pkg + " 节点=" + n +
+                " 整理后=" + texts.size + "条 同帧同刻，树比图晚" + (cap.treeAt - cap.at) + "ms")
+            panel?.chat?.addScreenText(
+                "这一屏的文字 · " + texts.size + " 条" +
+                    (if (cap.pkg.isNotEmpty()) "（" + cap.pkg + "）" else ""),
+                ScreenTextPolicy.body(texts)
+            ) {
+                RunLog.i("按钮", "你点了发给助手（提取的屏幕文字） | 节点=" + n)
+                SendQueue.enqueueExtract(snapshot, n) { bb ->
+                    if (bb == null) addMsg("没存上盘，没发出去。你再点一次试试。")
+                }
+            }
+        }
+    }
+
+    // ---------- 笔圈（状态机全在 PenCropController，这里只有宿主接口） ----------
+    private val penCrop: PenCropController by lazy {
+        PenCropController(context, object : PenCropController.Host {
+            override fun cropOuter() = outer
+            override fun cropGlow() = glow
+            override fun hidePageChromeForCrop() {
+                // 圈选态只留原屏和笔迹（用户定的，推翻了「圈到一半能挂断」）：
+                // 面板、坞全隐身，岛和光由控制器藏，网页状态机出 WEB 时
+                // 已经回屏外了。浮动电平条整段删了，它以前正压在分析钮上
+                panel?.visibility = View.INVISIBLE   // 不用 GONE，保 TextureView surface
+                dock?.visibility = View.INVISIBLE
+                webBackdrop?.visibility = View.INVISIBLE
+                webEnergy?.visibility = View.INVISIBLE
+                hideKeyboard()
+            }
+            override fun restorePageChromeAfterCrop() {
+                // 控制器自己退的（确认/取消/返回/两分钟没人碰/现截失败）：
+                // 报给状态机，它摆回进圈选前那个状态的整套界面。状态机拆
+                // 圈选时 cropExitBySurface 立着，目标状态马上自己摆，这里不插手
+                if (cropExitBySurface) return
+                if (Surface.current == SurfaceState.CROP)
+                    Surface.go(cropReturn, "圈选自己退了")
+            }
+            override fun cropAnalyze(frame: AssistCapture.Capture, crop: Rect) {
+                // 松手即传：图和树都是圈选那一次捕获的，不回头读任何全局槽
+                enqueueAnalysis(frame, crop)
+            }
+            override fun cropTell(msg: String) { addMsg(msg) }
+        })
+    }
+
+    /** 上传隐身的钩子：FilePickerActivity 起成功选择器才回调这里让路。 */
+    private fun registerPickerHook() {
+        FilePickerActivity.sessionHook = object : FilePickerActivity.SessionHook {
+            override fun snapshotForPicker(): FilePickerActivity.Scene? =
+                if (!selfShowing) null
+                else FilePickerActivity.Scene(Surface.current == SurfaceState.WEB, IslandState.inCallNow,
+                    System.currentTimeMillis())
+            override fun stealthForPicker() {
+                Surface.go(SurfaceState.PICKER, "选文件隐身")
+            }
+        }
+    }
+
+    /**
+     * 焦点抖一下不许撤圈。旧写法窗口焦点丢 800ms 没回来就无条件撤圈选，
+     * 画完的圈和按钮一起没（真机现场），它不查焦点丢给谁了。
+     * 冻结帧和笔迹全在本地，通知栏拉下来又推回去，用户应该看到圈还在；
+     * 这里现在只记日志，退圈选的门只剩用户动作和状态机。
+     */
+    private fun installFocusWatch(root: View) {
+        root.viewTreeObserver.addOnWindowFocusChangeListener { has ->
+            Log.i(TAG, "window focus " + (if (has) "back" else "lost") +
+                " surface=" + Surface.current + " crop=" + penCrop.describeState() +
+                "（只记日志，不撤任何界面）")
+            if (!has && penCrop.isActive)
+                RunLog.i("笔圈", "窗口焦点丢了（通知栏？），圈留着不动，焦点回来原样继续")
+        }
+    }
+
+    private fun toggleRecording() {
+        val ctx = context
+        val pause = !ShellService.userPaused
+        RunLog.i("按钮", "你点了" + if (pause) "暂停录音" else "恢复录音")
+        val i = Intent(ctx, ShellService::class.java).setAction(
+            if (pause) ShellService.ACTION_PAUSE else ShellService.ACTION_RESUME)
+        if (Build.VERSION.SDK_INT >= 26) ctx.startForegroundService(i) else ctx.startService(i)
+        panel?.setRecordingPaused(pause)
+        addMsg(if (pause) "录音停了，你点恢复我再开。通话不受影响。" else "录音恢复了。")
+    }
+
+    // ---------- 刷新 ----------
+    private fun refresh() {
+        val snap = IslandPhase.snapshot()
+        panel?.update(snap)
+        dock?.syncFromPhase()
+        val capId = IslandState.lastCaptionId
+        if (capId.isNotEmpty() && capId != baselineCaptionId)
+            panel?.chat?.upsertCaption(capId, IslandState.lastCaptionText)
+        // 状态过期了形象也回常态：页面冻住时头像 sha 跟状态词一起冻，
+        // 只修文字不修形象，岛和面板还是会挂着一副旧活儿的样子
+        val statusFresh = OfficialStatusPolicy.isFresh(IslandState.officialText,
+            IslandState.officialAt, System.currentTimeMillis(), snap.inCall)
+        panel?.avatar?.setClip(
+            if (snap.inCall) AvatarClip.CALL
+            else if (!statusFresh) AvatarClip.IDLE
+            else AvatarAssets.clipBySha(context, IslandState.pageAvSha)
+                ?: AvatarAssets.clipOf(snap.statusText) ?: AvatarClip.IDLE,
+            if (snap.inCall) 0 else IslandState.pageAvPhaseMs)
+        if (analyzingSince > 0 && IslandState.captionAt > analyzingSince) {
+            IslandPhase.analyzingUntil = 0; analyzingSince = 0
+        }
+        val now = System.currentTimeMillis()
+        if (prevInCall && !snap.inCall && showing && hideReason != "hangup") {
+            RunLog.i("通话", "通话自己结束了，页面 3 秒没人碰就自关")
+            addMsg("通话结束了。我回岛上守着，你打字或点按钮我就留在这。")
+            val at = now
+            h.postDelayed({
+                if (showing && !IslandState.inCallNow && !IslandPhase.callIntent &&
+                    lastInteractAt <= at) {
+                    hideReason = "call-ended"
+                    Surface.go(SurfaceState.ISLAND, "通话自己结束，页面自关")
+                }
+            }, 3000)
+        }
+        prevInCall = snap.inCall
+        updateBanner()
+    }
+
+    private fun updateBanner() {
+        val p = panel ?: return
+        val wc = WebCapsule.get(context)
+        // 先看失败：失败时页面可能看着健康，旧逻辑「健康就藏横幅」会把失败吞掉
+        val failure = wc.callFailureText()
+        if (failure.isNotEmpty()) {
+            p.setBanner(failure, showRetry = true, showWeb = true)
+            if (lastLoadingLog != "failed") {
+                lastLoadingLog = "failed"
+                RunLog.w("通话", "失败横幅上屏，两个出口都给了（再试一次/打开网页）")
+            }
+            return
+        }
+        if (IslandState.inCallNow) { p.setBanner(null); return }
+        val stage = wc.callStageText()
+        if (stage.isNotEmpty()) {
+            // 还在拨：状态机知道第几轮等了多久，页面不再按 reason 猜文案
+            p.setBanner(stage, showRetry = wc.callWaitedSecs() >= 20, showWeb = false)
+            return
+        }
+        if (wc.pageHealthy()) { p.setBanner(null); return }
+        val reason = wc.pageHealthReason()
+        val tries = wc.pageReloadAttempts()
+        p.setBanner(when {
+            reason.startsWith("http") || reason == "error-page" ->
+                "官网刚回了个错误页，我已经拦下来自动刷新了" +
+                    (if (tries > 0) "（第 " + tries + " 次）" else "") + "。"
+            reason.startsWith("net") -> "网络断了一下，我在自动重连。"
+            else -> "页面在加载，不用你点任何东西。"
+        }, showRetry = true, showWeb = true)
+        val key = reason + "/" + tries
+        if (key != lastLoadingLog) {
+            lastLoadingLog = key
+            RunLog.i("网页", "加载横幅 | 原因=" + reason + " 重载=" + tries + "次")
+        }
+    }
+
+    // ---------- 屏幕上下文时序 ----------
+    /** 先藏自己和岛、等合成器画干净原屏，再无障碍截。旧字幕烧不进图。 */
+    private fun captureClean(done: (Boolean) -> Unit) {
+        val root = outer
+        val t0 = System.currentTimeMillis()
+        IslandGate.setTempHidden(true, "分析截图前藏岛")
+        root?.visibility = View.INVISIBLE
+        fun restore() {
+            root?.visibility = View.VISIBLE
+            IslandGate.setTempHidden(false, "分析截图完成")
+        }
+        h.postDelayed({
+            AssistCapture.a11yScreenshot { ok ->
+                restore()
+                RunLog.i("分析", "补截" + (if (ok) "成功" else "失败") + " | 耗时=" +
+                    (System.currentTimeMillis() - t0) + "ms " + AssistCapture.describe())
+                done(ok)
+            }
+        }, 180)
+        h.postDelayed({ if (outer?.visibility == View.INVISIBLE) restore() }, 2000)
+    }
+
+    override fun onHandleScreenshot(screenshot: Bitmap?) {
+        super.onHandleScreenshot(screenshot)
+        AssistCapture.onSystemScreenshot(screenshot)
+    }
+
+    override fun onHandleAssist(state: AssistState) {
+        super.onHandleAssist(state)
+        AssistCapture.onStructure(context, state.assistStructure,
+            state.index, state.count, state.isFocused)
+    }
+
+    override fun onShow(args: Bundle?, showFlags: Int) {
+        super.onShow(args, showFlags)
+        showing = true; selfShowing = true
+        // 选文件回来的恢复放最前面：跳过截图、跳过拨号、不重置现场、不重抽光
+        if (args?.getString(FilePickerActivity.KEY_RESTORE) ==
+                FilePickerActivity.RESTORE_FILE_PICKER) {
+            restoreFromPicker(args); return
+        }
+        if (args?.getString(FilePickerActivity.KEY_RESTORE) ==
+                LogViewerActivity.RESTORE_LOG) {
+            restoreFromLog(); return
+        }
+        FilePickerActivity.onSessionShownNormally()
+        penCrop.sweepOrphans("onShow自检")
+        // 长按永远落长按页：状态机先关掉还占着场的那个（日志页关掉、
+        // 网页回屏外、圈选撤层），reenter 因为系统藏窗可能没走完 onHide。
+        // 放在入场动画和截图之前，面板先真在场再谈样子
+        Surface.go(SurfaceState.PANEL, "长按唤醒", reenter = true)
+        IslandGate.setPagePresent(true, "长按页唤醒")
+        IslandGate.setTempHidden(false, "长按页唤醒")
+        shownAt = System.currentTimeMillis()
+        lastLoadingLog = ""; hideReason = "system"; collapseBlockAt = 0
+        // 真唤醒才抽光线档位；通话还活着时对话不清，上一通的最后一条不许回潮
+        GlowTier.rollForWake()
+        if (!IslandState.inCallNow) {
+            // 只清上一通的字幕和说明。队列气泡跨唤醒保留，本通话内更不清
+            panel?.chat?.clearExceptQueue()
+            panel?.energyBar?.clearHistory()
+            baselineCaptionId = IslandState.lastCaptionId
+            renderQueue(SendQueue.bubbles())
+        }
+        panel?.markCrashUnread(RunLog.lastCrashText.isNotEmpty())
+        panel?.playEntrance()
+        panel?.post { glow?.logGeometry("唤醒") }
+        round = AssistCapture.beginRound(context)
+        val myRound = round
+        val wc = WebCapsule.get(context)
+        RunLog.i("唤醒", "长按页起来了 | flags=" + showFlags + " 健康=" + wc.pageHealthReason() +
+            " 通话=" + wc.callStageName() + " 截图开关=" + AssistCapture.shotEnabled +
+            " 层数=" + (outer?.childCount ?: 0) + " " + SendQueue.describe())
+        panel?.post {
+            RunLog.i("唤醒", "页面可见了 | 唤醒到可见=" + (System.currentTimeMillis() - shownAt) + "ms")
+        }
+        if (!AssistCapture.shotEnabled) {
+            h.postDelayed({ if (showing && round == myRound) captureClean { } }, 120)
+        } else {
+            h.postDelayed({
+                if (showing && round == myRound && AssistCapture.screenshot == null) {
+                    AssistCapture.screenshotStripped = true
+                    RunLog.w("唤醒", "系统 240ms 没给截图，我用无障碍兜底（下次唤醒试跳板）")
+                    captureClean { }
+                }
+            }, 240)
+        }
+        if (IslandState.inCallNow) {
+            IslandPhase.callIntent = true
+            RunLog.i("唤醒", "回页面，通话还活着，不重拨")
+        } else {
+            wc.clickCall()
+        }
+        IslandState.callPriority = true
+        IslandState.callPriorityAt = System.currentTimeMillis()
+        prevInCall = IslandState.inCallNow
+        h.removeCallbacks(tick); h.post(tick); armAutoHide()
+    }
+
+    /** 选文件回来的现场恢复。文件在隐身时已经交回网页了，这里只把样子摆回去。 */
+    private fun restoreFromPicker(args: Bundle) {
+        val wantWeb = args.getBoolean(FilePickerActivity.KEY_WEB_MODE, true)
+        val files = args.getInt(FilePickerActivity.KEY_FILES, 0)
+        shownAt = System.currentTimeMillis()
+        hideReason = "system"; collapseBlockAt = 0
+        penCrop.sweepOrphans("选文件恢复自检")
+        IslandGate.setPagePresent(true, "选文件回来")
+        IslandGate.setTempHidden(false, "选文件回来")
+        Surface.go(if (wantWeb) SurfaceState.WEB else SurfaceState.PANEL,
+            "选文件回来", reenter = true)
+        IslandState.callPriority = true
+        IslandState.callPriorityAt = System.currentTimeMillis()
+        prevInCall = IslandState.inCallNow
+        h.removeCallbacks(tick); h.post(tick); armAutoHide()
+        panel?.post { glow?.logGeometry("恢复") }
+        FilePickerActivity.pendingNotice?.let { addMsg(it); FilePickerActivity.pendingNotice = null }
+        RunLog.i("上传", "现场恢复完成 文件" + files + "个 网页模式=" + wantWeb +
+            " 通话=" + IslandState.inCallNow + "（没截图、没拨号、WebView没重载、光没重抽）")
+    }
+
+    /**
+     * 日志页关了回长按页。跟选文件恢复同一口径：不截图、不拨号、不重载、
+     * 不清对话——用户只是去翻了眼日志，通话和现场都该原样。通话在日志
+     * 期间自己结束了也照样落长按页，不偷偷重拨。
+     */
+    private fun restoreFromLog() {
+        shownAt = System.currentTimeMillis()
+        hideReason = "system"; collapseBlockAt = 0
+        penCrop.sweepOrphans("日志回来自检")
+        panel?.markCrashUnread(RunLog.lastCrashText.isNotEmpty())
+        Surface.go(SurfaceState.PANEL, "日志页关了回来", reenter = true)
+        IslandState.callPriority = true
+        IslandState.callPriorityAt = System.currentTimeMillis()
+        prevInCall = IslandState.inCallNow
+        h.removeCallbacks(tick); h.post(tick); armAutoHide()
+        RunLog.i("唤醒", "日志看完回长按页 通话=" + IslandState.inCallNow +
+            "（没截图、没拨号、日志文件没动）")
+    }
+
+    override fun onBackPressed() {
+        if (Surface.current == SurfaceState.CROP && penCrop.onBackPressed()) return
+        RunLog.i("按钮", "你按了返回 | 界面状态=" + Surface.current)
+        if (Surface.current == SurfaceState.WEB)
+            Surface.go(SurfaceState.PANEL, "返回键回长按页")
+        else collapse("back")
+    }
+
+    override fun onHide() {
+        showing = false; selfShowing = false
+        // 系统自己藏的（不是状态机让我藏的）：面板/网页/圈选都落岛上，
+        // 状态机拆干净当前状态。日志和选择器本来就是我让开的，状态留着，
+        // 它们关的时候会带恢复标志把我叫回来
+        if (Surface.current == SurfaceState.PANEL || Surface.current == SurfaceState.WEB ||
+                Surface.current == SurfaceState.CROP)
+            Surface.go(SurfaceState.ISLAND, "会话被系统藏了:" + hideReason)
+        // 日志态岛只留常态：日志独占一屏，字幕不许展开盖住它，
+        // 通话中点岛照样能回长按页。其余时候岛接管
+        IslandGate.setPagePresent(Surface.current == SurfaceState.LOG,
+            "会话藏窗:" + hideReason)
+        try { WebCapsule.get(context).returnToOverlay() } catch (ignored: Exception) {}
+        h.removeCallbacks(tick); h.removeCallbacks(autoHide)
+        FrameClock.logFrameStats()
+        RunLog.i("唤醒", "页面藏了 | 原因=" + hideReason + " 通话=" + IslandState.inCallNow +
+            " 意图=" + IslandPhase.callIntent + " 界面状态=" + Surface.current +
+            " 层数=" + (outer?.childCount ?: 0) + " " + AssistCapture.describe())
+        if (!IslandState.inCallNow && !IslandPhase.callIntent) {
+            try {
+                val ctx = context
+                val i = Intent(ctx, ShellService::class.java).setAction(ShellService.ACTION_START)
+                if (Build.VERSION.SDK_INT >= 26) ctx.startForegroundService(i) else ctx.startService(i)
+            } catch (e: Exception) { Log.w(TAG, "resume guard", e) }
+        }
+        super.onHide()
+    }
+
+    companion object {
+        private const val TAG = "AssistantSession"
+        @Volatile var showing = false
+    }
+}

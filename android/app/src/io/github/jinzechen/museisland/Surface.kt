@@ -1,0 +1,229 @@
+package io.github.jinzechen.museisland
+
+/**
+ * 单状态机（ 0.5.0 第 2 段）。
+ *
+ * 用户那句「单独，只存在一个生命周期」翻译成代码就是这一个变量：
+ * 现在谁在场只有一个主人。以前没有——会话、岛、网页、Activity 四个
+ * 系统各记各的布尔值，每个入口函数自己记着要藏谁，漏记一个就叠一层，
+ * 日志就是全漏了，15:58 那张六层图是结构的默认输出，不是抽风。
+ *
+ * 规矩写死在这里，宿主（AssistantSession）只提供每个状态的进出动作：
+ * 1. 入口全走一扇门 [SurfaceMachine.go]。先关旧状态的界面，再开新的，
+ *    顺序不许任何调用方自己排。
+ * 2. 同状态重复进直接忽略（连点日志五次只有一个实例，第一道闸就是它）。
+ * 3. 转移途中再来的请求排队，当前转移走完再处理，不许嵌套到一半
+ *    又拆另一半。
+ * 4. 进新状态失败（圈选容器没建好、日志页拉不起来）就干净退回原状态，
+ *    不许停在「状态说在日志、画面什么都没有」。
+ *
+ * 这个文件故意不碰 Android：状态转移、边缘手势判定、岛状态过期都是
+ * 纯逻辑，桩测能直接编译这份源码真跑（/02-校验脚本）。
+ * 通话不是界面状态。状态机只管界面在场，永远不碰 WebView 实例、
+ * 音频轨道和拨号状态机；对网页只许挪位置、改可见性、改可聚焦性。
+ */
+enum class SurfaceState {
+    ISLAND,   // 会话藏了，岛接管（通话照常跑，岛是它的样子）
+    PANEL,    // 长按页：面板 + 坞 + 光，岛只留常态
+    WEB,      // 岛和坞之间整块是网页，其余自有 UI 全退
+    LOG,      // 日志页独占一屏，会话让开；离开关闭页面，文件不动
+    CROP,     // 原屏 + 笔迹（圈选自己的三态保留，见 PenCropController）
+    PICKER    // 系统文件选择器，助手整页隐身让路
+}
+
+/** App 侧普通导航不进状态机，但进出要报到，日志里才能对清当时谁在场。 */
+enum class AppPage { NONE, HOME, TALK, LOG }
+
+class SurfaceMachine(
+    private val effects: Effects,
+    private val log: (String) -> Unit = {},
+    initial: SurfaceState = SurfaceState.ISLAND
+) {
+    interface Effects {
+        /** 关掉 [state] 的界面（关界面不删内容）。[to] 是接下来要去哪。 */
+        fun exit(state: SurfaceState, to: SurfaceState, why: String)
+        /** 打开 [state] 的界面。返回 false = 没打开，状态机会退回 [from]。 */
+        fun enter(state: SurfaceState, from: SurfaceState, why: String): Boolean
+    }
+
+    @Volatile var current: SurfaceState = initial; private set
+    @Volatile var appPage: AppPage = AppPage.NONE; private set
+
+    private class Req(val to: SurfaceState, val why: String, val reenter: Boolean)
+    private val queue = ArrayDeque<Req>()
+    private var transitioning = false
+
+    /**
+     * 唯一入口。[reenter] 只给系统生命周期用（会话被系统藏了又叫回来，
+     * 状态可能还停在旧值，界面必须重摆一遍）；用户点击永远不带它，
+     * 同状态连点就该被忽略。
+     */
+    fun go(to: SurfaceState, why: String, reenter: Boolean = false) {
+        queue.addLast(Req(to, why, reenter))
+        if (transitioning) return   // 途中来的排队，循环会接着处理
+        transitioning = true
+        try {
+            var guard = 0
+            while (queue.isNotEmpty()) {
+                if (++guard > 32) {
+                    // 正常序列到不了这：某处进出动作在互相触发。停在当前
+                    // 状态并留痕，比无限循环把主线程拖死强
+                    log("状态机队列转了 32 轮还没空，我停在 " + current + " 并丢掉剩下的请求")
+                    queue.clear(); break
+                }
+                step(queue.removeFirst())
+            }
+        } finally { transitioning = false }
+    }
+
+    private fun step(r: Req) {
+        val from = current
+        if (r.to == from && !r.reenter) {
+            log("已经在 " + from + "，重复进忽略 | why=" + r.why)
+            return
+        }
+        // 先关旧的，再开新的。reenter 时旧的也要先关干净，不许在旧界面上再摆一层
+        effects.exit(from, r.to, r.why)
+        current = r.to
+        if (effects.enter(r.to, from, r.why)) {
+            log(from.toString() + " → " + r.to + " | why=" + r.why +
+                (if (appPage != AppPage.NONE) " App页=" + appPage else ""))
+            return
+        }
+        log("进 " + r.to + " 失败（why=" + r.why + "），干净退回 " + from)
+        effects.exit(r.to, from, "进" + r.to + "失败收尾")
+        current = from
+        if (!effects.enter(from, r.to, "进" + r.to + "失败退回")) {
+            // 原状态也回不去（会话已经没了之类）：岛是永远接得住的那个
+            log("退回 " + from + " 也失败，落岛上")
+            effects.exit(from, SurfaceState.ISLAND, "兜底落岛")
+            current = SurfaceState.ISLAND
+            effects.enter(SurfaceState.ISLAND, from, "兜底落岛")
+        }
+    }
+
+    fun reportAppPage(page: AppPage, present: Boolean) {
+        val next = if (present) page
+            else if (appPage == page) AppPage.NONE else appPage
+        if (next == appPage) return
+        appPage = next
+        log("App 页报到：" + page + (if (present) " 进来" else " 离开") +
+            " | 界面状态=" + current)
+    }
+}
+
+/**
+ * 全局那一台。会话实例会被系统回收重建，状态不能跟着实例死，所以
+ * 机器住这里，会话出生时把自己绑成宿主。没宿主时进出动作当成功记账
+ * （进程刚起、会话还没建过），宿主一绑上就按当前状态对齐。
+ */
+object Surface {
+    @Volatile var host: SurfaceMachine.Effects? = null
+    @Volatile var logSink: (String) -> Unit = {}
+
+    val machine = SurfaceMachine(object : SurfaceMachine.Effects {
+        override fun exit(state: SurfaceState, to: SurfaceState, why: String) {
+            host?.exit(state, to, why)
+        }
+        override fun enter(state: SurfaceState, from: SurfaceState, why: String): Boolean =
+            host?.enter(state, from, why) ?: true
+    }, log = { logSink(it) })
+
+    val current: SurfaceState get() = machine.current
+    fun go(to: SurfaceState, why: String, reenter: Boolean = false) =
+        machine.go(to, why, reenter)
+}
+
+/**
+ * 日志页单实例守卫的逻辑层。状态机的同状态忽略是第一道闸，清单的
+ * singleTop 加 CLEAR_TOP 是系统层那道，这道记「页面现在开着没有」：
+ * 连点、恢复时序撞车、Activity 还没 onCreate 又来一次，都只认第一次。
+ */
+class SinglePageGuard {
+    @Volatile var open = false; private set
+    /** true = 这次该真开；false = 已经开着（或正在开），调用方什么都别做。 */
+    @Synchronized fun tryOpen(): Boolean {
+        if (open) return false
+        open = true; return true
+    }
+    @Synchronized fun closed() { open = false }
+}
+
+/**
+ * 边缘手势（网页态的返回/收起，文字出口已经删了）。
+ *
+ * 探针量到的是：这台机器跑 HyperOS 自己的全屏手势，
+ * AOSP 的 exclusion 大概率没人认，左右边缘归小米 FSG 在输入层先截。
+ * FSG 具体吃多宽只读查不到、得真机滑，所以形状按保守值写：左右各留
+ * [SYSTEM_DP] 给系统，助手的手势只认 [SYSTEM_DP] 到 [BAND_OUTER_DP]
+ * 这条带起手的。真机探针量出真数，只改这里的常量，别处不许抄数字。
+ *
+ * 方向映射按使用者的手感定了：按 HyperOS
+ * 原生逻辑来，左边缘往里滑是返回，右边缘往里滑也是返回，两边往里
+ * 都是回长按页，不用为助手另学一套。收起成岛不抢返回这条手势——
+ * 点面板外面，或者从通话坞上滑（PanelLayout 的 onSwipeUp）。
+ */
+object EdgeGestures {
+    const val SYSTEM_DP = 24f        // 贴边这条留给 HyperOS FSG，助手不抢
+    const val BAND_OUTER_DP = 56f    // 起手带外沿：24~56dp 起手才算助手的
+    const val TRIGGER_DP = 48f       // 横向位移过这个数才判定
+    const val AXIS_RATIO = 2f        // 横向分量要压过纵向两倍，斜滑不误判
+    const val PROBE_DP = 72f         // 探针日志只记离边这个范围内的起手
+
+    enum class Swipe { LEFT_IN, RIGHT_IN }   // 左边缘往里 / 右边缘往里
+    enum class Action { BACK_TO_PANEL, COLLAPSE }
+
+    // 用户定版：HyperOS 原生逻辑，两边往里都是返回。COLLAPSE 不再由
+    // 边缘手势触发，枚举留着是因为返回键/坞上滑那条路还用得上语义
+    var LEFT_IN: Action = Action.BACK_TO_PANEL
+    var RIGHT_IN: Action = Action.BACK_TO_PANEL
+
+    fun actionOf(s: Swipe): Action = if (s == Swipe.LEFT_IN) LEFT_IN else RIGHT_IN
+
+    /** 起手在不在助手的带里。null = 不是助手的手势，触摸整串归网页。 */
+    fun bandOf(startXDp: Float, widthDp: Float): Swipe? = when {
+        startXDp >= SYSTEM_DP && startXDp <= BAND_OUTER_DP -> Swipe.LEFT_IN
+        startXDp >= widthDp - BAND_OUTER_DP && startXDp <= widthDp - SYSTEM_DP ->
+            Swipe.RIGHT_IN
+        else -> null
+    }
+
+    /** 位移够不够判成立：方向要朝里、够远、够横。 */
+    fun triggered(s: Swipe, dxDp: Float, dyDp: Float): Boolean {
+        val inward = if (s == Swipe.LEFT_IN) dxDp else -dxDp
+        return inward >= TRIGGER_DP && kotlin.math.abs(dxDp) >= AXIS_RATIO * kotlin.math.abs(dyDp)
+    }
+}
+
+/**
+ * 岛上官网状态的过期规矩（探针定因：状态只进不出，70 分钟挂着一句
+ * 旧活儿）。时间戳记的是「这个值第一次出现」的时刻——轮询每两秒把
+ * 同一句旧话再读一遍不算新值，不然抱着一份死节点读到天荒地老也
+ * 永远「新鲜」。超过 [STALE_MS] 没新值且不在通话，岛回常态，绝不
+ * 继续挂旧状态。代价说清：一件活儿真干九十秒、状态词一个字没变，
+ * 岛也会先回常态，等下一个新状态词来了再上岛——宁可少报，不报旧的。
+ */
+object OfficialStatusPolicy {
+    const val STALE_MS = 90_000L
+    const val EMPTY_CLEAR_MS = 10_000L    // 连续读不到状态这么久，清旧值
+    const val BUSY_RESCAN_MS = 90_000L    // 忙碌词冻住这么久，清节点缓存重扫
+    const val BUSY_RELOAD_MS = 4 * 60_000L // 重扫还不变、屏外空闲，才考虑重载
+    const val RESTING = "Muse"
+
+    private val IDLE_WORDS = setOf("空闲中", "空闲", "待机", "待机中")
+
+    fun isIdle(text: String): Boolean = text.trim() in IDLE_WORDS
+
+    /** 岛现在该显示什么。[at] 是这个值第一次出现的时刻，0 = 没值。 */
+    fun display(text: String, at: Long, now: Long, inCall: Boolean): String {
+        if (text.isBlank()) return RESTING
+        if (inCall) return text            // 通话中状态照官网，过期规矩不掺和
+        if (isIdle(text)) return RESTING   // 任务结束就回常态，不挂着「空闲中」
+        if (at <= 0 || now - at > STALE_MS) return RESTING
+        return text
+    }
+
+    /** 左槽形象还能不能跟这个状态走。旧状态不残留，形象也一样回常态。 */
+    fun isFresh(text: String, at: Long, now: Long, inCall: Boolean): Boolean =
+        display(text, at, now, inCall) != RESTING || (inCall && text.isNotBlank())
+}

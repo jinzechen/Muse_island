@@ -1,0 +1,13 @@
+{
+    "_assistant_name": "你在 Muse 里给助手起的显示名,页面扫描靠它找状态文字。留空 = Muse。App 设置里也能改,设置里的值优先。",
+    "_tts_engine_package": "可选的第三方 TTS 引擎包名。留空 = 系统默认 TTS。",
+    "_upload_token": "和 upload_url 配套的 token,放在 X-MuseIsland-Token 头里。自己生成,别和别的服务共用。",
+    "_upload_url": "持续录音分段上传到你自己的服务器。留空 = 不上传,分段用完直接删。仓库没有默认服务器。持续录音本身也默认关,要在 App 里亲手打开。",
+    "_web_home_url": "官方 Muse 页面。留空 = https://muse.ai/。只有自托管或测试环境才需要改。",
+    "_说明": "复制成同目录的 config.json 再填。config.json 在 .gitignore 里,别提交。整份不填也照常能用,下面每一项的默认行为都写清了。契约见 INTERFACE.md。",
+    "assistant_name": "",
+    "tts_engine_package": "",
+    "upload_token": "",
+    "upload_url": "",
+    "web_home_url": ""
+}

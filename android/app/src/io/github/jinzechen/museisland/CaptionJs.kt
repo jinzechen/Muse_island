@@ -1,0 +1,130 @@
+package io.github.jinzechen.museisland
+
+/**
+ * 岛字幕的页面读取（用户截图证实旧版坏了之后重写）。
+ *
+ * 旧版病灶，日志实证：认角色选择器全落空（msgId=273 asst=0 role=0
+ * testid=0 live=13），兜底的 aria-live 捞到的是整个聊天区，slice(0,4000)
+ * 截的还是最前面四千字，所以岛上一直翻几小时前的旧汇报；而且每次
+ * 扫描都遍历整个聊天区取文字，通话时每 200ms 一遍，CPU 大头也有它。
+ *
+ * 新规则，宁可不显示也不能翻旧账：
+ *  - 只认 [data-message-id] 消息元素，aria-live/段落兜底整条删掉。
+ *  - 第一次扫描把已有消息全部标记已读；一次冒出四条以上算批量加载
+ *    历史，同样全部已读。只有之后一条条新长出来的消息才进跟踪表。
+ *  - 角色三重判断：元素属性关键词、基线学到的结构分组（类名签名+
+ *    气泡位置）、气泡几何（左=助手、右=用户）；还认不出就看它是否在
+ *    助手出声时长大。始终认不出就不上岛。
+ *  - 扫描只查消息个数和跟踪中的几条，不再遍历聊天区。
+ * 诊断只记结构、位置、长度和哈希，不记对话内容。
+ *
+ *  送达那块只在这里加了一行钩子：扫描入口调
+ * `window.__miAckCheck(els)`（SendJs），让回执认领搭字幕已经在跑的
+ * 消息枚举，不另开全页扫描。字幕的角色判定和已读规则没动。
+ */
+object CaptionJs {
+    const val INSTALL = """
+try{if(!window.__miCapScan){
+var __capSeen={},__capTrack={},__capGroups={},__capBase=false,__capLoudAt=0,__capLastScan=0;
+var __capSkip='script,style,noscript,template,svg,button,input,textarea,select,[role=button],[aria-hidden=true],[data-testid=thinking-status],[data-testid=citation-pill],[data-streamdown=code-block-header]';
+function __capDiag(s){try{window.IslandBridge.captionDiag(String(s).slice(0,900));}catch(e){}}
+function __capRms(){try{if(window.__miAn){var b=new Float32Array(window.__miAn.fftSize);window.__miAn.getFloatTimeDomainData(b);var s=0;for(var i=0;i<b.length;i++)s+=b[i]*b[i];window.__miRms=Math.sqrt(s/b.length);}}catch(e){}
+ if((window.__miRms||0)>0.002)__capLoudAt=Date.now();return Date.now()-__capLoudAt<3000;}
+function __capText(el){var out=[],w=document.createTreeWalker(el,NodeFilter.SHOW_TEXT,null,false),n;
+ while((n=w.nextNode())){var p=n.parentElement,skip=false;
+  while(p&&p!==el){if(p.matches&&p.matches(__capSkip)){skip=true;break;}p=p.parentElement;}
+  if(skip)continue;var t=n.nodeValue;if(!t||!t.trim())continue;
+  var blk=n.parentElement&&/^(P|LI|H1|H2|H3|H4|BLOCKQUOTE|PRE|TR)$/.test(n.parentElement.tagName);
+  out.push((blk&&out.length?'\n':'')+t);}
+ return out.join('').replace(/[ \t]+/g,' ').replace(/\n{2,}/g,'\n').trim();}
+function __capHash(s){var h=5381;for(var i=0;i<s.length;i++)h=((h<<5)+h+s.charCodeAt(i))|0;return (h>>>0).toString(16);}
+function __capCls(e){try{return String(e.className&&e.className.baseVal!==undefined?e.className.baseVal:e.className||'');}catch(x){return '';}}
+function __capSig(el){var p=el.parentElement;
+ return el.tagName+'|'+__capCls(el).split(/\s+/).sort().join('.')+'|'+(p?p.tagName+'.'+__capCls(p).split(/\s+/).sort().join('.'):'');}
+function __capBubble(el){
+ var er=el.getBoundingClientRect(),need=(el.textContent||'').trim().length*0.75,best=er,bw=er.width||1e9;
+ try{var ds=el.querySelectorAll('div,p,section,article');
+  for(var i=0;i<ds.length;i++){var d=ds[i];
+   if((d.textContent||'').trim().length<need)continue;
+   var r=d.getBoundingClientRect();
+   if(r.width>30&&r.width<bw){bw=r.width;best=r;}}}catch(e){}
+ return best;}
+function __capGeom(el){var W=window.innerWidth||412,b=__capBubble(el);
+ if(!b||b.width<=0)return {role:'',b:b,W:W};
+ if(b.left>W*0.26&&b.right>W*0.82)return {role:'user',b:b,W:W};
+ if(b.left<W*0.16)return {role:'assistant',b:b,W:W};
+ return {role:'',b:b,W:W};}
+function __capExplicit(el){var vals=[],e=el;
+ for(var d=0;d<3&&e;d++,e=e.parentElement){
+  if(e.attributes)for(var i=0;i<e.attributes.length;i++){
+   var a=e.attributes[i];if(a.name==='data-message-id')continue;
+   vals.push(a.name+'='+a.value);}}
+ var s=' '+vals.join(' ').toLowerCase()+' ';
+ if(/[-_ =](assistant|bot|agent|muse)([-_ ]|$)/.test(s))return 'assistant';
+ if(/[-_ =](user|human|self|me|you)([-_ ]|$)/.test(s))return 'user';
+ return '';}
+function __capLearn(els){
+ var start=Math.max(0,els.length-80),groups={};
+ for(var i=start;i<els.length;i++){var el=els[i],sig=__capSig(el),g=__capGeom(el);
+  var o=groups[sig]||(groups[sig]={n:0,left:0,width:0,len:0,role:''});
+  o.n++;o.left+=g.b?g.b.left:0;o.votes=o.votes||{};if(g.role)o.votes[g.role]=(o.votes[g.role]||0)+1;o.width+=g.b?g.b.width:0;
+  o.len+=(el.textContent||'').trim().length;
+  var ex=__capExplicit(el);if(ex)o.role=ex;else if(g.role&&!o.role)o.role=g.role;}
+ __capGroups=groups;
+ var parts=[];
+ Object.keys(groups).forEach(function(k){var o=groups[k];
+  parts.push('g n='+o.n+' role='+(o.role||'?')+' left='+Math.round(o.left/o.n)+
+   ' votes='+JSON.stringify(o.votes||{})+' w='+Math.round(o.width/o.n)+' len='+Math.round(o.len/o.n)+' sig='+k.slice(0,180));});
+ __capDiag('baseline msgs='+els.length+' W='+(window.innerWidth||0)+' groups='+parts.length);
+ parts.slice(0,8).forEach(__capDiag);}
+function __capClassify(el){
+ var ex=__capExplicit(el);if(ex)return {role:ex,why:'attr'};
+ // 真机:全部消息同一个类名签名(groups=1),结构分组分不出人,
+ // 几何必须排前面;分组只在几乎全票一致时才兜底。
+ var geo=__capGeom(el);
+ if(geo.role)return {role:geo.role,why:'geom'};
+ var g=__capGroups[__capSig(el)];
+ if(g&&g.votes){var a=g.votes.assistant||0,u=g.votes.user||0;
+  if(a+u>=8&&a/(a+u)>0.92)return {role:'assistant',why:'group-unanimous'};
+  if(a+u>=8&&u/(a+u)>0.92)return {role:'user',why:'group-unanimous'};}
+ return {role:'',why:'unknown'};}
+window.__miCapScan=function(){try{
+ if(!window.IslandBridge||!document.body)return;
+ var now=Date.now();if(now-__capLastScan<350)return;__capLastScan=now;
+ var speaking=__capRms();
+ var els=document.querySelectorAll('[data-message-id]');
+ // 送达回执的钩子():挂在扫描入口,基线/批量加载/增量三条路
+ // 全经过它,回执不会被"批量标已读"或角色过滤吞掉。待确认表空的时候
+ // 它第一行就返回,字幕判定一个字没动。认领逻辑在 SendJs.ACK_INSTALL。
+ try{if(window.__miAckCheck)window.__miAckCheck(els);}catch(e){}
+ if(!els.length)return;
+ if(!__capBase){for(var i=0;i<els.length;i++)__capSeen[els[i].getAttribute('data-message-id')]=1;
+  __capBase=true;__capLearn(els);return;}
+ var fresh=[];
+ for(var i=0;i<els.length;i++){var id=els[i].getAttribute('data-message-id');
+  if(id&&!__capSeen[id])fresh.push(els[i]);}
+ if(fresh.length>4){for(var i=0;i<fresh.length;i++)__capSeen[fresh[i].getAttribute('data-message-id')]=1;
+  __capDiag('bulk-load n='+fresh.length+' marked-read');__capLearn(els);return;}
+ for(var i=0;i<fresh.length;i++){var el=fresh[i],id=el.getAttribute('data-message-id');
+  __capSeen[id]=1;__capTrack[id]={role:'',why:'',lastLen:0,sent:'',born:now};
+  var c=__capClassify(el),geo=__capGeom(el);
+  __capTrack[id].role=c.role;__capTrack[id].why=c.why;
+  __capDiag('new id='+__capHash(id)+' role='+(c.role||'?')+' why='+c.why+
+   ' bubble='+(geo.b?Math.round(geo.b.left)+','+Math.round(geo.b.width):'0')+'/'+geo.W+
+   ' len='+(el.textContent||'').trim().length+' sig='+__capSig(el).slice(0,180));}
+ var keys=Object.keys(__capTrack);
+ if(keys.length>10)keys.slice(0,keys.length-10).forEach(function(k){delete __capTrack[k];});
+ for(var i=Math.max(0,els.length-8);i<els.length;i++){var el=els[i],id=el.getAttribute('data-message-id');
+  var tr=__capTrack[id];if(!tr)continue;
+  var text=__capText(el);if(!text)continue;
+  if(!tr.role){var c=__capClassify(el);tr.role=c.role;tr.why=c.why;
+   if(!tr.role&&tr.lastLen>0&&text.length>tr.lastLen+8&&speaking){tr.role='assistant';tr.why='grew-while-speaking';
+    __capDiag('classify-late id='+__capHash(id)+' assistant grew-while-speaking');}}
+  tr.lastLen=text.length;
+  if(tr.role!=='assistant')continue;
+  if(text===tr.sent)continue;tr.sent=text;
+  try{window.IslandBridge.caption('m:'+id,text.slice(0,4000),'message-'+tr.why,!!speaking);}catch(e){}}
+}catch(e){}};
+}}catch(e){}
+"""
+}

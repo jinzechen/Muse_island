@@ -1,0 +1,127 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Muse Island (Android). 普通应用安装,不需要 root、不需要 Xposed、
+     不冒充任何别的应用包名。上游私人版的 priv-app 模块变体和系统 Hook
+     没有进开源版,所以这里也没有签名级权限和 xposed 元数据。 -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="io.github.jinzechen.museisland"
+    android:versionCode="1"
+    android:versionName="0.1.0">
+    <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="34"/>
+    <!-- 麦克风:语音通话要用;持续录音是默认关的可选项,打开才用同一权限 -->
+    <uses-permission android:name="android.permission.RECORD_AUDIO"/>
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE"/>
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE"/>
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED"/>
+    <uses-permission android:name="android.permission.WAKE_LOCK"/>
+    <uses-permission android:name="android.permission.INTERNET"/>
+    <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW"/>
+    <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS"/>
+    <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS"/>
+    <uses-permission android:name="android.permission.SCHEDULE_EXACT_ALARM"/>
+    <!-- 助理会话读屏幕内容(Android 17 起的保护级别因机型而异,拿不到就退回无障碍那条路) -->
+    <uses-permission android:name="android.permission.READ_ASSIST_STRUCTURE_SCREEN_CONTENT"/>
+    <queries>
+        <intent><action android:name="android.intent.action.TTS_SERVICE"/></intent>
+        <intent><action android:name="android.speech.RecognitionService"/></intent>
+    </queries>
+    <application android:name=".IslandApp"
+        android:label="Muse Island"
+        android:icon="@drawable/ic_launcher"
+        android:roundIcon="@drawable/ic_launcher"
+        android:theme="@android:style/Theme.DeviceDefault"
+        android:allowBackup="false">
+        <activity android:name=".MainActivity" android:exported="true"
+            android:launchMode="singleTop" android:label="Muse Island">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN"/>
+                <category android:name="android.intent.category.LAUNCHER"/>
+            </intent-filter>
+        </activity>
+        <service android:name=".ShellService" android:exported="false"
+            android:stopWithTask="false"
+            android:foregroundServiceType="specialUse">
+            <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="灵动岛状态同步与语音唤醒"/>
+        </service>
+        <!-- 默认数字助理:长按电源键由系统分发到这里,不硬拦截按键 -->
+        <service android:name=".IslandVoiceInteractionService"
+            android:label="Muse Island"
+            android:exported="true"
+            android:permission="android.permission.BIND_VOICE_INTERACTION">
+            <meta-data android:name="android.voice_interaction"
+                android:resource="@xml/voice_interaction_service"/>
+            <intent-filter>
+                <action android:name="android.service.voice.VoiceInteractionService"/>
+            </intent-filter>
+        </service>
+        <service android:name=".AssistantSessionService"
+            android:exported="true"
+            android:permission="android.permission.BIND_VOICE_INTERACTION"/>
+        <service android:name=".IslandRecognitionService"
+            android:label="Muse Island 语音识别"
+            android:exported="true">
+            <meta-data android:name="android.speech"
+                android:resource="@xml/recognition_service"/>
+            <intent-filter>
+                <action android:name="android.speech.RecognitionService"/>
+                <category android:name="android.intent.category.DEFAULT"/>
+            </intent-filter>
+        </service>
+        <activity android:name=".WebCapsuleActivity" android:exported="false"
+            android:label="网页登录"/>
+        <!-- 透明跳板 + ACTION_ASSIST 兜底:拿到焦点再触发会话 -->
+        <activity android:name=".AssistTrampolineActivity" android:exported="true"
+            android:label="Muse Island" android:excludeFromRecents="true"
+            android:launchMode="singleInstance" android:taskAffinity=""
+            android:theme="@android:style/Theme.Translucent.NoTitleBar">
+            <intent-filter>
+                <action android:name="android.intent.action.ASSIST"/>
+                <category android:name="android.intent.category.DEFAULT"/>
+            </intent-filter>
+        </activity>
+        <activity android:name=".LogViewerActivity" android:exported="false"
+            android:launchMode="singleTop"
+            android:label="日志" android:excludeFromRecents="true"
+            android:theme="@android:style/Theme.DeviceDefault.NoActionBar"/>
+        <!-- 日志分享走自家只读 provider(手工构建没 AndroidX),只认 logs 目录 -->
+        <provider android:name=".LogFileProvider"
+            android:authorities="io.github.jinzechen.museisland.logs"
+            android:exported="false" android:grantUriPermissions="true"/>
+        <activity android:name=".FilePickerActivity" android:exported="false"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar"/>
+        <activity android:name=".TalkActivity" android:exported="false"
+            android:launchMode="singleTop"
+            android:label="语音通话"/>
+        <service android:name=".IslandAccessibilityService"
+            android:label="Muse Island"
+            android:exported="true"
+            android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+            <intent-filter>
+                <action android:name="android.accessibilityservice.AccessibilityService"/>
+            </intent-filter>
+            <meta-data android:name="android.accessibilityservice"
+                android:resource="@xml/accessibility_service"/>
+        </service>
+        <service android:name=".IslandNotificationListener"
+            android:label="Muse Island 通知"
+            android:exported="true"
+            android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE">
+            <intent-filter>
+                <action android:name="android.service.notification.NotificationListenerService"/>
+            </intent-filter>
+        </service>
+        <receiver android:name=".BootReceiver" android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED"/>
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED"/>
+            </intent-filter>
+        </receiver>
+        <receiver android:name=".WatchdogReceiver" android:exported="false">
+            <intent-filter>
+                <action android:name="io.github.jinzechen.museisland.WATCHDOG"/>
+            </intent-filter>
+        </receiver>
+    </application>
+</manifest>

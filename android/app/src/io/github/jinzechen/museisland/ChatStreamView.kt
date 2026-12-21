@@ -1,0 +1,423 @@
+package io.github.jinzechen.museisland
+
+import android.content.Context
+import android.graphics.Canvas
+import android.graphics.LinearGradient
+import android.graphics.Paint
+import android.graphics.PorterDuff
+import android.graphics.PorterDuffXfermode
+import android.graphics.Shader
+import android.graphics.Typeface
+import android.view.Gravity
+import android.view.View
+import android.widget.Button
+import android.widget.FrameLayout
+import android.widget.LinearLayout
+import android.widget.ScrollView
+import android.widget.TextView
+
+/**
+ * 唯一对话流（第十四条：对话只有一个主人）。
+ *
+ * 通话字幕、打字、分析结果、系统说明全按时间进这一条，旧版的字幕卡加
+ * 消息流两份、卡叠卡露半截旧字，到这里为止。官网一条消息一个 id，
+ * [upsertCaption] 按 id 原地长大，同一句话在页面上只出现一处。
+ *
+ * 视口高度由外层布局给死（权重吃剩余空间），长回复在视口里面滚，
+ * 永远顶不到电平、输入和通话栏——这是结构，不是运气。自动跟尾，
+ * 用户上滑看旧的就不抢滚动，只在底部留一颗带黄点的向下箭头。顶部真渐隐
+ * （DST_OUT，旧字淡出去，不是被盒子盖住切半行）。
+ *
+ * 字号：助手 20sp 行高 1.4，用户 17sp 灰气泡，旧内容同字号只降明度。
+ * 没送达的话标发送中/失败加一键重发，不画假回显。
+ */
+class ChatStreamView(ctx: Context) : FrameLayout(ctx) {
+
+    enum class Who { MUSEISLAND, USER, NOTICE }
+
+    class Entry internal constructor(
+        val key: String, val who: Who, val root: LinearLayout,
+        val text: TextView, val meta: TextView, val actions: LinearLayout,
+        val imgWrap: FrameLayout, val img: android.widget.ImageView,
+        val imgStatus: TextView
+    ) { var body: String = "" }
+
+    private val scroll = FadingScrollView(ctx)
+    private val list = LinearLayout(ctx)
+    private val newPill: Button
+    private val entries = ArrayList<Entry>()
+    private var seq = 0L
+    private var following = true
+
+    init {
+        list.orientation = LinearLayout.VERTICAL
+        list.setPadding(dp(2), dp(10), dp(2), dp(8))
+        // 内容不满一屏时贴底长，最新一句永远在电平上方、眼睛不用找
+        list.gravity = Gravity.BOTTOM
+        scroll.isVerticalScrollBarEnabled = false
+        scroll.isFillViewport = true
+        scroll.addView(list, FrameLayout.LayoutParams(
+            LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
+        addView(scroll, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
+        scroll.setOnScrollChangeListener { _, _, y, _, _ ->
+            following = distanceToBottom(y) <= dp(56)
+            if (following) hideNewPill()
+        }
+        newPill = iconOnlyButton(ctx, "new-talk", "有新话，点这里滚到底",
+            IslandColors.GLASS_FILL_SOLID, IslandColors.TEXT, iconDp = 20,
+            stroke = IslandColors.BORDER).apply {
+            visibility = GONE; elevation = dp(6).toFloat()
+            setOnClickListener { scrollToBottom(smooth = true) }
+        }
+        addView(newPill, LayoutParams(dp(48), dp(48)).apply {
+            gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL; bottomMargin = dp(6)
+        })
+    }
+
+    // ---------- 进流的四个口，此外没有第五个 ----------
+
+    /**
+     * 官网真文字（字幕和打字回复都是它）：同一 id 原地更新，新 id 才新起
+     * 一条。协调者只喂 IslandState 的 lastCaptionId/Text，本地绝不另抄一份。
+     */
+    fun upsertCaption(id: String, text: String) {
+        val body = text.trim()
+        if (body.isEmpty()) return
+        val key = "cap:" + id.ifEmpty { body.hashCode().toString() }
+        val existing = entries.lastOrNull { it.key == key }
+        if (existing != null) {
+            if (existing.body == body) return
+            existing.body = body; existing.text.text = body
+            afterChange(existing)
+            return
+        }
+        // 同一句话换了 id 又来一遍（官网重挂消息时见过）：不重复上屏
+        if (entries.lastOrNull { it.who == Who.MUSEISLAND }?.body == body) return
+        val e = newEntry(key, Who.MUSEISLAND, body)
+        afterChange(e)
+    }
+
+    /** 用户打的/点的。返回条目键，送达与否回来标在同一条上。 */
+    fun addUser(text: String): String {
+        val key = "user:" + (++seq)
+        val e = newEntry(key, Who.USER, text.trim())
+        following = true            // 自己刚说的话，镜头就该跟过去
+        afterChange(e)
+        return key
+    }
+
+    /** 本地说明（没拿到截图、通话结束了这类），不是助手在官网说的话。 */
+    fun addNotice(text: String) {
+        val t = text.trim(); if (t.isEmpty()) return
+        if (entries.lastOrNull()?.let { it.who == Who.NOTICE && it.body == t } == true) return
+        afterChange(newEntry("notice:" + (++seq), Who.NOTICE, t))
+    }
+
+    fun markSending(key: String) = setMeta(key, "发送中…", null)
+    fun markSent(key: String) = setMeta(key, "", null)
+
+    /** 失败看得见、输入不丢、能一键重发。红只给挂断，这里靠字和形态说清。 */
+    fun markFailed(key: String, reason: String, onRetry: (() -> Unit)?) {
+        setMeta(key, "没发出去" + if (reason.isNotEmpty()) " · $reason" else "", onRetry)
+    }
+
+    /** 送达队列的用户条目：用队列 id 当键，重启后同一条还是同一条（集成补的口子）。 */
+    fun addUser(key: String, text: String): String {
+        entries.lastOrNull { it.key == key }?.let { return key }
+        val e = newEntry(key, Who.USER, text.trim())
+        afterChange(e)
+        return key
+    }
+
+    /**
+     * 队列状态行：[human] 原样上屏，一个字不拼。未知是「没确认到，可能
+     * 已经发了」，排队是排队，都不许被 markFailed 拼成「没发出去」。
+     */
+    /**
+     * 截到的/选到的图进对话流（第 3 段）。用户点了眼睛只看到一句话、
+     * 看不到刚截的那张图，这就是补法：落盘的那份文件直接当缩略图，
+     * 送达状态挂在图角上。同一文件只解码一次，队列每变一次就重解
+     * 一张图是自己找卡。
+     */
+    fun setQueueImage(key: String, file: java.io.File?) {
+        val e = entries.lastOrNull { it.key == key } ?: return
+        if (file == null || !file.exists()) { e.imgWrap.visibility = GONE; return }
+        val sig = file.absolutePath + "/" + file.length()
+        if (e.img.tag == sig) { e.imgWrap.visibility = VISIBLE; return }
+        val bmp = try {
+            val o = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            android.graphics.BitmapFactory.decodeFile(file.absolutePath, o)
+            var sample = 1
+            while (o.outWidth / sample > 720 || o.outHeight / sample > 960) sample *= 2
+            android.graphics.BitmapFactory.decodeFile(file.absolutePath,
+                android.graphics.BitmapFactory.Options().apply { inSampleSize = sample })
+        } catch (x: Exception) { null }
+        if (bmp == null) { e.imgWrap.visibility = GONE; return }
+        e.img.tag = sig
+        e.img.setImageBitmap(bmp)
+        // 宽封顶 232dp、高封顶 300dp，等比。整屏截图缩进来也认得出是哪屏
+        val maxW = dp(232); val maxH = dp(300)
+        var w = maxW; var h = (bmp.height.toFloat() * w / bmp.width).toInt()
+        if (h > maxH) { h = maxH; w = (bmp.width.toFloat() * h / bmp.height).toInt() }
+        e.imgWrap.layoutParams = LinearLayout.LayoutParams(w, h).apply { topMargin = dp(6) }
+        e.imgWrap.visibility = VISIBLE
+        if (following) scrollToBottom()
+    }
+
+    fun markQueue(key: String, human: String, onTap: (() -> Unit)? = null) {
+        val e = entries.lastOrNull { it.key == key } ?: return
+        // 有图时状态挂图上，文字行收起来，同一个状态不许出现两处
+        if (e.imgWrap.visibility == VISIBLE) {
+            e.imgStatus.text = human
+            e.imgStatus.visibility = if (human.isEmpty()) GONE else VISIBLE
+            e.meta.visibility = GONE
+            if (following) scrollToBottom()
+            return
+        }
+        e.meta.text = human
+        e.meta.visibility = if (human.isEmpty()) GONE else VISIBLE
+        e.meta.setOnClickListener(if (onTap == null) null else OnClickListener { onTap() })
+        e.meta.isClickable = onTap != null
+        if (following) scrollToBottom()
+    }
+
+    /** 队列条目下面的小钮排（重发先对账/打开网页/跳过/删掉）。空表就收起来。 */
+    fun setQueueActions(key: String, acts: List<Pair<String, () -> Unit>>) {
+        val e = entries.lastOrNull { it.key == key } ?: return
+        val sig = acts.joinToString("|") { it.first }
+        if (e.actions.tag == sig) return
+        e.actions.tag = sig
+        e.actions.removeAllViews()
+        e.actions.visibility = if (acts.isEmpty()) GONE else VISIBLE
+        for ((label, act) in acts) {
+            // 控件零文字：标签进 contentDescription，钮上只有图标。
+            // 队列那几件事各有各的形，认不出的兜底用时间线也不写字
+            val icon = when {
+                label.contains("重发") -> "retry"
+                label.contains("跳过") -> "skip"
+                label.contains("清理") -> "clean"
+                label.contains("网页") -> "globe"
+                label.contains("删") -> "trash"
+                label.contains("发给助手") -> "send"
+                label.contains("分析") -> "eye-screen"
+                label.contains("复制") -> "copy"
+                else -> "log"
+            }
+            val btn = iconOnlyButton(context, icon, label,
+                IslandColors.GRAY_BTN_DIM, IslandColors.TEXT, iconDp = 20)
+            btn.setOnClickListener { act() }
+            e.actions.addView(btn, LinearLayout.LayoutParams(dp(46), dp(46)).apply {
+                topMargin = dp(6); leftMargin = dp(8)
+            })
+        }
+    }
+
+    fun removeEntry(key: String) {
+        val e = entries.lastOrNull { it.key == key } ?: return
+        entries.remove(e); list.removeView(e.root)
+    }
+
+    fun hasEntry(key: String): Boolean = entries.any { it.key == key }
+
+    /** 本地说明加一颗动作钮（提取文字的「发给助手」走这里）。 */
+    fun addNoticeWithAction(text: String, label: String, act: () -> Unit) {
+        val t = text.trim(); if (t.isEmpty()) return
+        val key = "notice:" + (++seq)
+        afterChange(newEntry(key, Who.NOTICE, t))
+        setQueueActions(key, listOf(label to act))
+    }
+
+    /**
+     * 提取到的当前屏幕文字（）：一张玻璃气泡，头一行说清哪一屏、
+     * 多少条，正文是整理好的人读顺序。长按整张复制正文，下面还有复制
+     * 和发给助手两颗图标钮——复制这种事不该靠猜手势。
+     */
+    fun addScreenText(header: String, body: String, onSend: (() -> Unit)?) {
+        val key = "notice:" + (++seq)
+        val e = newEntry(key, Who.NOTICE, header + "\n" + body)
+        e.text.textSize = 15f
+        e.text.setTextColor(IslandColors.TEXT)
+        e.text.background = roundedBg(IslandColors.GLASS_FILL, dp(18).toFloat(),
+            IslandColors.BORDER_SOFT, dp(1))
+        e.text.setPadding(dp(16), dp(12), dp(16), dp(12))
+        e.text.setTextIsSelectable(false)
+        fun copy() {
+            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE)
+                as android.content.ClipboardManager
+            cm.setPrimaryClip(android.content.ClipData.newPlainText("屏幕文字", body))
+            RunLog.i("按钮", "你复制了提取的屏幕文字 | " + body.length + "字")
+            try {
+                android.widget.Toast.makeText(context, "屏幕文字复制好了",
+                    android.widget.Toast.LENGTH_SHORT).show()
+            } catch (ignored: Exception) {}
+        }
+        e.text.setOnLongClickListener { copy(); true }
+        e.text.contentDescription = "提取到的屏幕文字，长按复制"
+        following = true
+        afterChange(e)
+        val acts = ArrayList<Pair<String, () -> Unit>>()
+        acts.add("复制屏幕文字" to { copy() })
+        if (onSend != null) acts.add("发给助手" to onSend)
+        setQueueActions(key, acts)
+    }
+
+    fun clearAll() {
+        entries.clear(); list.removeAllViews(); following = true; hideNewPill()
+    }
+
+    /**
+     * 唤醒只清上一通的字幕和说明，队列气泡留着（第 3 段）。旧写法整流
+     * 清掉再按 queueShowFrom 把已送达的挡在门外，s1 下次唤醒就没了——
+     * 用户口径是两边当场看得见同一条，气泡跨唤醒保留是长按页这半。
+     * 队列条目的键是发送号（s12 这样），字幕按消息 id 去重在 upsertCaption。
+     */
+    fun clearExceptQueue() {
+        val gone = entries.filter { !it.key.matches(Regex("s\\d+")) }
+        gone.forEach { list.removeView(it.root) }
+        entries.removeAll(gone.toSet())
+        following = true; hideNewPill()
+    }
+
+    fun isEmpty(): Boolean = entries.isEmpty()
+
+    // ---------- 内部 ----------
+
+    private fun setMeta(key: String, meta: String, onRetry: (() -> Unit)?) {
+        val e = entries.lastOrNull { it.key == key } ?: return
+        e.meta.text = if (onRetry != null && meta.isNotEmpty()) "$meta　点这里重发" else meta
+        e.meta.visibility = if (meta.isEmpty()) GONE else VISIBLE
+        e.meta.setOnClickListener(if (onRetry == null) null else OnClickListener { onRetry() })
+        e.meta.isClickable = onRetry != null
+        if (following) scrollToBottom()
+    }
+
+    private fun newEntry(key: String, who: Who, body: String): Entry {
+        val ctx = context
+        val root = LinearLayout(ctx).apply { orientation = LinearLayout.VERTICAL }
+        val tv = TextView(ctx)
+        val meta = TextView(ctx).apply {
+            textSize = 12.5f; setTextColor(IslandColors.TEXT_SEC); visibility = GONE
+            setPadding(dp(4), dp(3), dp(4), 0); minHeight = dp(28)
+        }
+        when (who) {
+            Who.MUSEISLAND -> {
+                tv.textSize = 20f; tv.setTextColor(IslandColors.TEXT)
+                tv.typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+                tv.setLineSpacing(0f, 1.4f)
+                tv.setPadding(dp(2), 0, dp(14), 0)
+                root.gravity = Gravity.START
+            }
+            Who.USER -> {
+                tv.textSize = 17f; tv.setTextColor(IslandColors.TEXT)
+                tv.setLineSpacing(0f, 1.32f)
+                tv.background = roundedBg(IslandColors.USER_BUBBLE, dp(19).toFloat())
+                tv.setPadding(dp(16), dp(10), dp(16), dp(10))
+                tv.maxWidth = (resources.displayMetrics.widthPixels * 0.78f).toInt()
+                meta.gravity = Gravity.END
+                root.gravity = Gravity.END
+            }
+            Who.NOTICE -> {
+                tv.textSize = 14f; tv.setTextColor(IslandColors.TEXT_SEC)
+                tv.setLineSpacing(0f, 1.35f)
+                tv.setPadding(dp(2), 0, dp(14), 0)
+                root.gravity = Gravity.START
+            }
+        }
+        tv.text = body
+        root.addView(tv, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT))
+        // 缩略图位：圆角裁切，状态胶囊压在图角上（第 3 段）
+        val img = android.widget.ImageView(ctx).apply {
+            scaleType = android.widget.ImageView.ScaleType.CENTER_CROP
+        }
+        val imgStatus = TextView(ctx).apply {
+            textSize = 12f; setTextColor(IslandColors.TEXT)
+            background = roundedBg(0xCC1C1C1E.toInt(), dp(12).toFloat())
+            setPadding(dp(10), dp(4), dp(10), dp(4))
+            maxWidth = dp(216)
+        }
+        val imgWrap = FrameLayout(ctx).apply {
+            visibility = GONE
+            background = roundedBg(IslandColors.GLASS_FILL_SOLID, dp(16).toFloat(),
+                IslandColors.BORDER_SOFT, dp(1))
+            clipToOutline = true
+            addView(img, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
+            addView(imgStatus, LayoutParams(
+                LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply {
+                gravity = Gravity.BOTTOM or Gravity.START
+                leftMargin = dp(8); bottomMargin = dp(8)
+            })
+        }
+        root.addView(imgWrap)
+        root.addView(meta)
+        val actRow = LinearLayout(ctx).apply {
+            orientation = LinearLayout.HORIZONTAL; visibility = GONE
+            gravity = if (who == Who.USER) Gravity.END else Gravity.START
+        }
+        root.addView(actRow)
+        val lp = LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT)
+        lp.topMargin = if (entries.isEmpty()) 0 else dp(if (who == Who.NOTICE) 8 else 14)
+        list.addView(root, lp)
+        val e = Entry(key, who, root, tv, meta, actRow, imgWrap, img, imgStatus).apply { this.body = body }
+        entries.add(e)
+        while (entries.size > 60) { list.removeView(entries[0].root); entries.removeAt(0) }
+        return e
+    }
+
+    private fun afterChange(changed: Entry) {
+        // 旧内容同字号只降明度：最新一条全亮，往上退成可回看的背景
+        entries.forEachIndexed { i, e ->
+            e.root.alpha = when (entries.size - 1 - i) { 0 -> 1f; 1 -> 0.88f; else -> 0.72f }
+        }
+        if (following) scrollToBottom()
+        else if (changed === entries.lastOrNull()) newPill.visibility = VISIBLE
+    }
+
+    private fun distanceToBottom(y: Int = scroll.scrollY): Int {
+        val content = list.height
+        return (content - scroll.height - y).coerceAtLeast(0)
+    }
+
+    fun scrollToBottom(smooth: Boolean = false) {
+        hideNewPill()
+        scroll.post {
+            val target = (list.height - scroll.height).coerceAtLeast(0)
+            if (smooth) scroll.smoothScrollTo(0, target) else scroll.scrollTo(0, target)
+            following = true
+        }
+    }
+
+    private fun hideNewPill() { if (newPill.visibility != GONE) newPill.visibility = GONE }
+
+    /** 顶部渐隐：画完内容再用 DST_OUT 把顶上 46dp 擦淡，滚到顶就不擦。 */
+    private inner class FadingScrollView(ctx: Context) : ScrollView(ctx) {
+        private val fadePaint = Paint().apply {
+            xfermode = PorterDuffXfermode(PorterDuff.Mode.DST_OUT)
+        }
+        private var fadeShader: LinearGradient? = null
+        private var fadeForHeight = 0
+
+        init { overScrollMode = OVER_SCROLL_NEVER }
+
+        override fun dispatchDraw(c: Canvas) {
+            val fadePx = dp(46)
+            if (scrollY <= 0 || height <= fadePx) { super.dispatchDraw(c); return }
+            val strength = (scrollY.toFloat() / dp(24)).coerceIn(0f, 1f)
+            val layer = c.saveLayer(0f, scrollY.toFloat(), width.toFloat(),
+                (scrollY + height).toFloat(), null)
+            super.dispatchDraw(c)
+            if (fadeForHeight != fadePx) {
+                fadeForHeight = fadePx
+                fadeShader = LinearGradient(0f, 0f, 0f, fadePx.toFloat(),
+                    0xFF000000.toInt(), 0x00000000, Shader.TileMode.CLAMP)
+            }
+            c.save(); c.translate(0f, scrollY.toFloat())
+            fadePaint.shader = fadeShader
+            fadePaint.alpha = (255 * strength).toInt()
+            c.drawRect(0f, 0f, width.toFloat(), fadePx.toFloat(), fadePaint)
+            c.restore()
+            c.restoreToCount(layer)
+        }
+    }
+}

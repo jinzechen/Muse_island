@@ -1,0 +1,505 @@
+package io.github.jinzechen.museisland
+
+import android.accessibilityservice.AccessibilityService
+import android.content.Context
+import android.content.Intent
+import android.graphics.PixelFormat
+import android.graphics.drawable.GradientDrawable
+import android.os.Handler
+import android.os.Looper
+import android.util.Log
+import android.view.Gravity
+import android.view.View
+import android.view.WindowManager
+import android.widget.LinearLayout
+import android.widget.TextView
+
+/**
+ * 唯一显示的岛（用户定：只留下面那个圆形效果、放大，
+ * 去掉上面系统超级岛的重复显示）。自绘 overlay 胶囊：大圆头像 76dp +
+ * 官网状态文字原样。焦点通知不再上岛（IslandState 只存状态/帧）。
+ * HIG：胶囊高 88dp、头像圆 76dp、文字 17sp、圆角同心、半透明深色+细描边。
+ */
+class IslandOverlay(private val svc: AccessibilityService) {
+    private val main = Handler(Looper.getMainLooper())
+    private var wm: WindowManager? = null
+    private var pill: LinearLayout? = null
+    private var avatar: IslandAvatarView? = null
+    private var callAvatar: IslandAvatarView? = null
+    private var lastCoexistLog = ""
+    private var label: TextView? = null
+    private var spacer: View? = null
+    private var taskPanel: TextView? = null
+    private var topRowView: LinearLayout? = null
+    private var callRight = false
+    private var expanded = false
+    private var shown = false
+    private var winParams: WindowManager.LayoutParams? = null
+    private var cutCxStored = 0
+    // 触摸窗与显示窗分开(用户:岛站着,搜索框点不开)。
+    // 岛高约245px、状态栏152px,垂进内容区约93px 正压搜索框中间,而窗口
+    // 就等于胶囊矩形、安卓不给单窗设触摸子区,所以显示窗整窗穿透,
+    // 只在状态栏高度内留一条透明触摸带接单击/长按。布局外观一像素不动。
+    private var touchView: View? = null
+    private var touchParams: WindowManager.LayoutParams? = null
+    // 分区（用户定的 A）：形象带点助手放音效，文字有自己一小块
+    // 触摸窗贴着文字真实位置（点中间文字开最近任务面板）。岛冻结布局
+    // 一像素不动，加的只有触摸。代价说清：文字那一小条（最宽 150dp、
+    // 文字多高它多高）底下的应用点不到，这是「文字要能点」的直接结果；
+    // 搜索框其余部分照样能点，真机验收专门看这一条。
+    private var textTouchView: View? = null
+    private var textTouchParams: WindowManager.LayoutParams? = null
+    private var tempHiddenNow = false
+    private var downRawX = 0f
+    private var downRawY = 0f
+    // 岛字幕(用户授权的唯一展开:说话/汇报时岛往下来显示真文字)。
+    // 字幕在显示窗里,整窗穿透,触摸带不跟宽度;形象行和状态文字锁回原始内宽居中,
+    // 屏幕位置跟常态一致,收回完全还原。翻卡/收回一次性预约(Capsulyric节奏)。
+    private var captionView: TextView? = null
+    private var hintView: TextView? = null   // 没选图案/素材没到时的引导行
+    private var captionOn = false
+    private var widthAnim: android.animation.ValueAnimator? = null
+    private val captionTick = Runnable { update() }
+    private val statusExpiryTick = Runnable { update() }   // 90 秒到点回常态，不等下一次推送
+    // 字幕一层闸门（集成）：岛布局一像素不动，只压显示权。
+    // 页面在场只留常态 150dp；临时隐身整颗 INVISIBLE 且触摸带不吃触摸
+    private val gateImpl = object : IslandGate.Impl {
+        override fun onTempHidden(hidden: Boolean, why: String) {
+            main.post {
+                tempHiddenNow = hidden
+                if (hidden) widthAnim?.cancel()
+                textTouchView?.visibility = if (hidden) View.INVISIBLE else View.VISIBLE
+                pill?.visibility = if (hidden) View.INVISIBLE else View.VISIBLE
+                touchView?.let { tv ->
+                    tv.visibility = if (hidden) View.INVISIBLE else View.VISIBLE
+                    touchParams?.let { tp ->
+                        tp.flags = if (hidden) tp.flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+                            else tp.flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE.inv()
+                        try { wm?.updateViewLayout(tv, tp) } catch (ignored: Exception) {}
+                    }
+                }
+                if (!hidden) update()
+            }
+        }
+        override fun onPagePresent(present: Boolean, why: String) {
+            main.post { if (present) expanded = false; update() }
+        }
+    }
+
+    private fun dp(v: Int): Int =
+        (v * svc.resources.displayMetrics.density).toInt()
+
+    fun show() {
+        main.post {
+            if (shown) { update(); return@post }
+            try {
+                val ctx: Context = svc
+                val pillView = LinearLayout(ctx)
+                pill = pillView
+                pillView.orientation = LinearLayout.VERTICAL // 图案上、文字下方红线处
+                pillView.gravity = Gravity.CENTER_HORIZONTAL
+                val bg = GradientDrawable()
+                bg.setColor(0xE6101014.toInt())
+                bg.cornerRadius = dp(27).toFloat()
+                bg.setStroke(dp(1), 0x59FFFFFF)
+                pillView.background = bg
+                pillView.setPadding(dp(4), dp(6), dp(4), dp(3)) // 形象往下一点
+                pillView.elevation = dp(10).toFloat()
+                val avatarView = IslandAvatarView(ctx) // 本地原素材硬解循环,圆裁在视图里
+                avatar = avatarView
+                avatarView.contentDescription = "灵动岛图案"
+                val topRow = LinearLayout(ctx); topRowView = topRow; topRow.orientation = LinearLayout.HORIZONTAL
+                topRow.gravity = Gravity.CENTER_VERTICAL
+                topRow.addView(avatarView, LinearLayout.LayoutParams(dp(48), dp(48))) // 左:工作形象,位置不变
+                val spacerView = View(ctx); spacer = spacerView
+                topRow.addView(spacerView, LinearLayout.LayoutParams(0, dp(1), 1f)) // 中间空隙正对挖孔
+                // 右:实时对话形象,与左同存在(用户定);非通话隐藏,左图/文字排版不动
+                val callView = IslandAvatarView(ctx); callAvatar = callView
+                callView.contentDescription = "通话图案"
+                callView.setVoiceGated(true)   // 口型第一档：下行出声才动，布局不动
+                callView.visibility = View.GONE
+                topRow.addView(callView, LinearLayout.LayoutParams(dp(48), dp(48)))
+                pillView.addView(topRow, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
+                val labelView = TextView(ctx)
+                label = labelView
+                labelView.setTextColor(0xFFFFFFFF.toInt())
+                labelView.textSize = 14f
+                labelView.maxLines = 2
+                labelView.ellipsize = android.text.TextUtils.TruncateAt.END
+                labelView.gravity = Gravity.CENTER
+                val lp = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                )
+                pillView.addView(labelView, lp)
+                val hint = TextView(ctx); hintView = hint
+                hint.setTextColor(0xFFFFD60A.toInt()); hint.textSize = 11.5f
+                hint.maxLines = 1; hint.gravity = Gravity.CENTER
+                hint.ellipsize = android.text.TextUtils.TruncateAt.END
+                hint.visibility = View.GONE
+                hint.setPadding(dp(6), dp(1), dp(6), dp(4))
+                pillView.addView(hint, LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT))
+                val panel = TextView(ctx); taskPanel = panel
+                panel.setTextColor(0xFFFFFFFF.toInt()); panel.textSize = 13f; panel.gravity = Gravity.CENTER
+                panel.visibility = View.GONE; panel.setPadding(dp(8),dp(6),dp(8),dp(8))
+                pillView.addView(panel, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
+                val cap = TextView(ctx); captionView = cap
+                cap.setTextColor(0xFFFFFFFF.toInt()); cap.textSize = 17f // HIG正文17
+                cap.setLineSpacing(0f, 1.3f); cap.maxLines = 4
+                cap.gravity = Gravity.START; cap.visibility = View.GONE
+                cap.setPadding(dp(14), dp(8), dp(14), dp(12))
+                pillView.addView(cap, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
+                avatarView.isClickable=false; labelView.isClickable=false
+                // 单击开面板/长按唤醒挪到状态栏触摸带上(见下),胶囊本身不吃触摸
+                val windowManager =
+                    ctx.getSystemService(Context.WINDOW_SERVICE) as WindowManager
+                wm = windowManager
+                val islandW = dp(150) // 固定宽，不再被wrap压到头像宽致文字截断/偏左
+                val p = WindowManager.LayoutParams(
+                    islandW, WindowManager.LayoutParams.WRAP_CONTENT,
+                    WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+                    WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+                            or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE // 显示窗穿透,不挡搜索框
+                            or WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
+                            or WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS
+                            or WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED, // TextureView要硬件加速窗
+                    PixelFormat.TRANSLUCENT
+                )
+                p.gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
+                var cutCx = svc.resources.displayMetrics.widthPixels/2; var cutW = dp(22)
+                try { if (android.os.Build.VERSION.SDK_INT>=30) {
+                    val cut = windowManager.currentWindowMetrics.windowInsets.displayCutout
+                    val r = cut?.boundingRectTop
+                    if (r!=null && r.width()>0) { cutCx=r.centerX(); cutW=r.width(); Log.i(TAG,"DisplayCutout rect="+r) }
+                }} catch(e:Exception){ Log.w(TAG,"cutout",e) }
+                // 开源岛公式(islet/material-island): 岛中心=挖孔中心
+                p.x = cutCx - svc.resources.displayMetrics.widthPixels / 2
+                Log.i(TAG, "island center=cutoutCx=" + cutCx + " cutW=" + cutW + " x=" + p.x + " w=" + islandW)
+                if (android.os.Build.VERSION.SDK_INT >= 30)
+                    p.layoutInDisplayCutoutMode =
+                        WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+                // 对准前置摄像头挖孔：上移到状态栏岛位置（窗口默认被状态栏顶下来）
+                val sbId = svc.resources.getIdentifier("status_bar_height", "dimen", "android")
+                val sbH = if (sbId > 0) svc.resources.getDimensionPixelSize(sbId) else dp(40)
+                p.y = dp(0) // 岛贴顶消空隙
+                winParams = p; cutCxStored = cutCx
+                windowManager.addView(pillView, p)
+                // 透明触摸带:宽同岛、高=状态栏高,底边正好停在内容区上沿。
+                // 形象(19~175px)大半在带内,点形象/点岛上半截照旧开面板、长按唤醒;
+                // 文字和面板那截触摸直接落到下面应用,搜索框整条能点。
+                val tv = View(ctx); touchView = tv
+                tv.isClickable = true; tv.isLongClickable = true
+                tv.contentDescription = "灵动岛：点这里开最近任务，长按唤醒"
+                tv.setOnTouchListener { _, e ->
+                    if (e.actionMasked == android.view.MotionEvent.ACTION_DOWN) {
+                        downRawX = e.rawX; downRawY = e.rawY
+                    }
+                    false   // 只记落点，点击/长按照常走
+                }
+                tv.setOnClickListener {
+                    // 分区按形象在屏幕上的真实位置判：面板展开岛变宽、形象
+                    // 跟着挪，固定 dp 分区会错位。右槽没通话是空的，不装有龙
+                    val zone = IslandTouchPolicy.zone(downRawX, downRawY,
+                        rectOnScreen(avatar),
+                        if (callAvatar?.visibility == View.VISIBLE) rectOnScreen(callAvatar) else null,
+                        dp(6))
+                    when (zone) {
+                        IslandTouchPolicy.Zone.ARTWORK_LEFT,
+                        IslandTouchPolicy.Zone.ARTWORK_RIGHT ->
+                            // 图案还没着落时,点图案就是去选图案;着落了点哪儿都办事
+                            if (AvatarSource.hint(ctx) != null) openApp(ctx)
+                            else islandMainAction(ctx)
+                        IslandTouchPolicy.Zone.OTHER -> islandMainAction(ctx)
+                    }
+                }
+                tv.setOnLongClickListener { wakeFromIsland(ctx); true }
+                val tp = WindowManager.LayoutParams(
+                    islandW, sbH,
+                    WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+                    WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+                            or WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
+                            or WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+                    PixelFormat.TRANSLUCENT
+                )
+                tp.gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
+                tp.x = p.x; tp.y = 0
+                if (android.os.Build.VERSION.SDK_INT >= 30)
+                    tp.layoutInDisplayCutoutMode =
+                        WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+                touchParams = tp
+                windowManager.addView(tv, tp)
+                Log.i(TAG, "touch strip w=" + islandW + " h=" + sbH + " (status bar only)")
+                // 文字触摸窗：先给个名义位置，update 里按文字真实 bounds 对齐
+                val ttv = View(ctx); textTouchView = ttv
+                ttv.isClickable = true; ttv.isLongClickable = true
+                ttv.contentDescription = "岛上状态文字，点这里开最近任务面板"
+                ttv.setOnClickListener { islandMainAction(ctx) }
+                ttv.setOnLongClickListener { wakeFromIsland(ctx); true }
+                val ttp = WindowManager.LayoutParams(
+                    islandW, dp(22),
+                    WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+                    WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+                            or WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
+                            or WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+                    PixelFormat.TRANSLUCENT
+                )
+                ttp.gravity = Gravity.TOP or Gravity.START
+                ttp.x = cutCx - islandW / 2; ttp.y = dp(54)
+                if (android.os.Build.VERSION.SDK_INT >= 30)
+                    ttp.layoutInDisplayCutoutMode =
+                        WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+                textTouchParams = ttp
+                windowManager.addView(ttv, ttp)
+                shown = true
+                IslandGate.register(gateImpl)
+                // 不自加缩放动画（跳动源），只播官网动画drawable
+                update()
+                Log.i(TAG, "single overlay island shown 54dp island-fit pill, avatar 48dp circle")
+            } catch (e: Exception) {
+                Log.e(TAG, "overlay show failed", e)
+            }
+        }
+    }
+
+    private fun rectOnScreen(v: View?): IntArray? {
+        if (v == null || v.width <= 0 || v.height <= 0) return null
+        val loc = IntArray(2); v.getLocationOnScreen(loc)
+        return intArrayOf(loc[0], loc[1], loc[0] + v.width, loc[1] + v.height)
+    }
+
+    /** 点中间/点文字：没通话开最近任务面板；通话中回长按页（回程不许断，
+     *  这是收起不挂断的那条路，任务面板让位，记录里写清了）。 */
+    private fun islandMainAction(ctx: Context) {
+        if (IslandState.inCallNow || IslandPhase.callIntent) {
+            RunLog.i("按钮", "你点了岛中间/文字，通话中回长按页")
+            expanded = false
+            if (!IslandVoiceInteractionService.showAssistant()) {
+                val i = Intent(ctx, AssistTrampolineActivity::class.java)
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                try { ctx.startActivity(i) } catch (e: Exception) { Log.w(TAG, "trampoline", e) }
+            }
+            update()
+        } else {
+            expanded = !expanded
+            RunLog.i("按钮", "你点了岛中间/文字，最近任务面板=" + expanded)
+            update()
+        }
+    }
+
+    private fun wakeFromIsland(ctx: Context) {
+        Log.i(TAG, "island longclick wake call")
+        val i = Intent(ctx, ShellService::class.java).setAction(ShellService.ACTION_WAKE)
+        try { ctx.startForegroundService(i) } catch (e: Exception) { ctx.startService(i) }
+    }
+
+    /** 文字触摸窗贴到文字真实位置。宽封顶 150dp 居中，字幕/面板变宽时
+     *  不跟着把底下应用整条挡住；高就是文字自己的高。 */
+    private fun alignTextTouch() {
+        val ttv = textTouchView ?: return
+        val ttp = textTouchParams ?: return
+        val lv = label ?: return
+        if (tempHiddenNow || !shown) { ttv.visibility = View.INVISIBLE; return }
+        if (lv.width <= 0 || lv.height <= 0) return
+        val loc = IntArray(2); lv.getLocationOnScreen(loc)
+        val w = minOf(dp(150), lv.width + dp(16))
+        val x = loc[0] + lv.width / 2 - w / 2
+        if (ttp.width != w || ttp.height != lv.height || ttp.x != x || ttp.y != loc[1]) {
+            ttp.width = w; ttp.height = lv.height; ttp.x = x; ttp.y = loc[1]
+            try { wm?.updateViewLayout(ttv, ttp) } catch (ignored: Exception) {}
+        }
+        if (ttv.visibility != View.VISIBLE) ttv.visibility = View.VISIBLE
+    }
+
+    fun update() {
+        main.post {
+            if (!shown || pill == null) return@post
+            // 同存在:左=状态素材(官方状态词只驱动切换),右=通话全身素材。
+            // 都是本地原文件硬解循环;死页/空状态停在最后真素材,不跳兜底图。
+            val avatarView = avatar
+            // 单一 Phase 状态源:岛和长按页读同一份快照。statusText 仍是
+            // 官网原样文字,岛的布局/选素材逻辑一个像素、一条规则都没动。
+            val snap = IslandPhase.snapshot()
+            val stateText = snap.statusText
+            // 状态过期/空闲时形象也回常态。页面冻住时头像 sha 跟状态词一起
+            // 冻，只修文字的话岛上还是那副干旧活儿的样子。布局一像素没动
+            val statusFresh = OfficialStatusPolicy.isFresh(IslandState.officialText,
+                IslandState.officialAt, System.currentTimeMillis(), snap.inCall)
+            val byPageRaw = if (statusFresh) AvatarAssets.clipBySha(svc, IslandState.pageAvSha) else null
+            val byWord = AvatarAssets.clipOf(stateText)
+            // 交叉校验:忙碌词在场,页面 sha 却说站立/通话全身,说明选中的
+            // 是叠着的幽灵视频,不认它,按状态词播(:官网抱电脑干活,
+            // 岛左站着发呆)。页面 sha 跟状态词不打架时仍以页面身份为准
+            val byPage = if ((byPageRaw == AvatarClip.IDLE || byPageRaw == AvatarClip.CALL) &&
+                    byWord != null && byWord != AvatarClip.IDLE) null else byPageRaw
+            if (!statusFresh && !snap.inCall) avatarView?.setClip(AvatarClip.IDLE)
+            else if (byPage != null) avatarView?.setClip(byPage, IslandState.pageAvPhaseMs)
+            else avatarView?.setClip(byWord ?: AvatarClip.IDLE)
+            // 忙碌词还新鲜就预约到点复查：90 秒没新值，岛自己回常态，
+            // 不指望页面再推一次（那次推送正是可能永远不来的东西）
+            main.removeCallbacks(statusExpiryTick)
+            if (!snap.inCall && IslandState.officialAt > 0 &&
+                    !OfficialStatusPolicy.isIdle(IslandState.officialText)) {
+                val left = IslandState.officialAt + OfficialStatusPolicy.STALE_MS + 200 -
+                    System.currentTimeMillis()
+                if (left > 0) main.postDelayed(statusExpiryTick, left)
+            }
+            pill?.let { if (it.height > 0) IslandGate.islandHeightPx = it.height }
+            val screenOn = try { (svc.getSystemService(Context.POWER_SERVICE) as android.os.PowerManager).isInteractive } catch (e: Exception) { true }
+            avatarView?.setActive(screenOn)
+            val callView = callAvatar
+            val showCall = snap.inCall
+            if (callView != null) {
+                if (showCall) {
+                    callView.setClip(AvatarClip.CALL)
+                    if (callView.visibility != View.VISIBLE) callView.visibility = View.VISIBLE
+                } else if (callView.visibility != View.GONE) callView.visibility = View.GONE
+                callView.setActive(screenOn && showCall)
+            }
+            val coexist = "inCall=" + IslandState.inCallNow + " left=" + AvatarAssets.clipOf(stateText) +
+                " pageClip=" + byPage + "/" + byPageRaw + " sha=" + IslandState.pageAvSha.take(8) + " right=" + showCall
+            if (coexist != lastCoexistLog) { lastCoexistLog = coexist; Log.i(TAG, "coexist " + coexist) }
+            val t = snap.statusText // 官网状态过过期规矩后的那一句，旧值到点退回「助手」
+            val labelView = label
+            if (labelView != null && t != labelView.text.toString())
+                labelView.text = t
+            // 图案引导:没选/没抓到/没选图时默认图形下面挂一句,齐了就消失
+            val hint = AvatarSource.hint(svc)
+            hintView?.let { hv ->
+                if (hint == null) { if (hv.visibility != View.GONE) hv.visibility = View.GONE }
+                else {
+                    if (hv.text.toString() != hint) hv.text = hint
+                    if (hv.visibility != View.VISIBLE) hv.visibility = View.VISIBLE
+                }
+            }
+            val mayExpand = IslandGate.islandMayExpand   // !tempHidden && !pagePresent
+            val panel = taskPanel
+            if (panel != null) {
+                panel.visibility = if (expanded && mayExpand) View.VISIBLE else View.GONE
+                if (expanded && mayExpand) { val tt = taskText(); if (panel.text.toString() != tt) panel.text = tt }
+            }
+            // 字幕卡:到点翻卡,最后一张读完+linger且没在出声才收(话说一半不收)
+            val nowC = System.currentTimeMillis()
+            var capFrame: CaptionPager.Frame? = null
+            synchronized(IslandState.captionPager) {
+                if (IslandState.captionPager.hasText()) {
+                    val f = IslandState.captionPager.display(nowC)
+                    val expireAt = maxOf(IslandState.captionPager.lastCardReadAtMs(),
+                        IslandState.captionAt + 3500L)
+                    if (f.isLastCard && nowC >= expireAt && nowC - IslandState.captionSpeakingAt > 2000L) {
+                        IslandState.captionPager.clear()
+                    } else capFrame = f
+                }
+            }
+            val wantCaption = mayExpand && capFrame != null && capFrame!!.text.isNotEmpty()
+            val capView = captionView
+            if (capView != null) {
+                if (wantCaption) {
+                    if (capView.visibility != View.VISIBLE) capView.visibility = View.VISIBLE
+                    if (capView.text.toString() != capFrame!!.text) {
+                        capView.text = capFrame!!.text
+                        capView.alpha = 0.35f
+                        capView.animate().alpha(1f).setDuration(160).start()
+                    }
+                } else if (capView.visibility != View.GONE) capView.visibility = View.GONE
+            }
+            main.removeCallbacks(captionTick)
+            // 计时照常跑、只是不给显示：页面收起时岛接当前那张卡，不断句不重叠
+            if (capFrame != null && capFrame!!.text.isNotEmpty()) {
+                val nextAt = capFrame!!.nextCheckAtMs
+                    ?: maxOf(synchronized(IslandState.captionPager) { IslandState.captionPager.lastCardReadAtMs() },
+                        IslandState.captionAt + 3500L, IslandState.captionSpeakingAt + 2100L)
+                main.postDelayed(captionTick, (nextAt - nowC).coerceIn(120L, 8000L))
+            }
+            if (wantCaption != captionOn) {
+                captionOn = wantCaption
+                // 字幕期间形象行/状态文字锁原始内宽142dp居中:岛中心对挖孔,
+                // 所以两者屏幕位置跟常态完全一致,只有胶囊底色长出来
+                val headerW = if (captionOn) dp(142) else LinearLayout.LayoutParams.MATCH_PARENT
+                topRowView?.let { it.layoutParams = LinearLayout.LayoutParams(headerW, LinearLayout.LayoutParams.WRAP_CONTENT) }
+                label?.let { it.layoutParams = LinearLayout.LayoutParams(headerW, LinearLayout.LayoutParams.WRAP_CONTENT) }
+                Log.i(TAG, "caption " + if (captionOn) "expand" else "collapse")
+            }
+            // 任务面板居中长状:展开240dp宽居中对挖孔,收起150dp;字幕320dp优先
+            val wp = winParams; val wmm = wm; val pv = pill
+            if (wp != null && wmm != null && pv != null) {
+                val wantW = dp(if (!mayExpand) 150 else if (captionOn) 320 else if (expanded) 240 else 150)
+                pv.setPadding(dp(4), dp(if (expanded && mayExpand && !captionOn) 18 else 6), dp(4), dp(3))
+                if (wp.width != wantW && widthAnim?.isRunning != true) {
+                    wp.x = cutCxStored - svc.resources.displayMetrics.widthPixels / 2
+                    // 形变期间更新攒着(HyperLyrics屏障):动画结束再跑一轮上最新卡
+                    widthAnim?.cancel()
+                    widthAnim = android.animation.ValueAnimator.ofInt(wp.width, wantW).apply {
+                        duration = 250
+                        interpolator = android.view.animation.DecelerateInterpolator()
+                        addUpdateListener { a ->
+                            wp.width = a.animatedValue as Int
+                            try { wmm.updateViewLayout(pv, wp) } catch (ignored: Exception) {}
+                        }
+                        addListener(object : android.animation.AnimatorListenerAdapter() {
+                            override fun onAnimationEnd(animation: android.animation.Animator) { update() }
+                        })
+                        start()
+                    }
+                }
+                // 触摸带只跟任务面板走,字幕不跟:状态栏能点的范围不白变大,字幕区整窗穿透
+                val tp2 = touchParams; val tv2 = touchView
+                val touchW = dp(if (expanded && mayExpand) 240 else 150)
+                if (tp2 != null && tv2 != null && tp2.width != touchW) {
+                    tp2.width = touchW; tp2.x = wp.x
+                    try { wmm.updateViewLayout(tv2, tp2) } catch (ignored: Exception) {}
+                }
+            }
+            pill?.post { alignTextTouch() }   // 布局落定再对齐文字触摸窗
+        }
+    }
+
+    /**
+     * 任务面板只显示真状态:官方页面此刻那一句,加最近的字幕。
+     * 上游这里写死过一份私人待办清单,开源版删了 —— 拿不到状态就老实说。
+     */
+    private fun taskText(): String {
+        val status = IslandState.officialText.trim()
+        val caption = IslandState.lastCaptionText.trim()
+        return when {
+            status.isEmpty() && caption.isEmpty() ->
+                "还没读到官方页面状态\n打开 App 里的网页登录后,状态会同步到这里"
+            caption.isEmpty() -> status
+            status.isEmpty() -> caption.take(240)
+            else -> status + "\n\n" + caption.take(240)
+        }
+    }
+
+    private fun openApp(ctx: Context) {
+        try {
+            ctx.startActivity(Intent(ctx, MainActivity::class.java)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+        } catch (e: Exception) { Log.w(TAG, "open app", e) }
+    }
+    fun hide() {
+        IslandGate.unregister(gateImpl)
+        main.post {
+            val windowManager = wm
+            val pillView = pill
+            if (shown && windowManager != null && pillView != null) {
+                try { windowManager.removeView(pillView) } catch (ignored: Exception) {}
+            }
+            val tv = touchView
+            if (windowManager != null && tv != null) {
+                try { windowManager.removeView(tv) } catch (ignored: Exception) {}
+            }
+            val ttv = textTouchView
+            if (windowManager != null && ttv != null) {
+                try { windowManager.removeView(ttv) } catch (ignored: Exception) {}
+            }
+            avatar?.release(); callAvatar?.release()
+            shown = false
+            pill = null; hintView = null; touchView = null; touchParams = null; textTouchView = null; textTouchParams = null; avatar = null; callAvatar = null
+        }
+    }
+
+    companion object {
+        private const val TAG = "IslandOverlay"
+    }
+}
