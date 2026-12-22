@@ -1,5 +1,11 @@
 # 更新记录
 
+## 0.3.7（2026-12-23）
+
+- 修长按页仍拉不起来真根因：voice-interaction-service 缺
+  recognitionService，系统判 NOT VALID，showSession 系统侧 NPE。
+  xml 补 recognitionService 并恢复声明识别服务（如实报错）。
+
 ## 0.3.6（2026-12-23）
 
 - 修长按/点岛中间不跳长按页：装机清助理键后系统不认当前助理，

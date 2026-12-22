@@ -27,7 +27,7 @@ class AssistTrampolineActivity : Activity() {
         if (intent?.getBooleanExtra("wake_fallback", false) == true) {
             // s148可见兜底:长按页两轮没起来,明说+重试+去助理设置(HIG feedback)
             val tv = android.widget.TextView(this)
-            tv.text = "长按页没拉起来\n\n系统还没把奶龙认成当前助理。点下面重试，或去系统设置把默认数字助理选回奶龙。"
+            tv.text = "长按页没拉起来\n\n系统还没把本应用认成当前助理。点下面重试，或去系统设置把默认数字助理选回本应用。"
             tv.textSize = 17f; tv.setTextColor(0xFFFFFFFF.toInt())
             tv.setPadding(64, 160, 64, 64)
             val btn = android.widget.Button(this); btn.text = "重试打开长按页"
