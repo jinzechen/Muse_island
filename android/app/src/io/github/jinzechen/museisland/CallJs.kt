@@ -451,6 +451,7 @@ __lvlLog('bridge installed interval=33ms');
    senders.forEach(function(sn){add(sn.track);});
    (window.__miMicTracks||[]).forEach(add);
    if(window.__miMicStream)window.__miMicStream.getAudioTracks().forEach(add);
+   if(!senders.length&&!tracks.length)return 'ok=1 no-tracks';
    senders.forEach(function(sn){try{sn.replaceTrack(null);}catch(e){}});
    var stopped=0;tracks.forEach(function(t){try{t.stop();stopped++;}catch(e){}});
    if(window.__miMicSrc){try{window.__miMicSrc.disconnect();}catch(e){}}
@@ -462,17 +463,15 @@ __lvlLog('bridge installed interval=33ms');
   if(!window.__miMicYielded)return 'ok=1 not-yielded';
   window.__miMicYielded=0;
   window.__miMicYielding=1;
-  return navigator.mediaDevices.getUserMedia(window.__miOrigConstraints||{audio:true}).then(function(st){
+  navigator.mediaDevices.getUserMedia(window.__miOrigConstraints||{audio:true}).then(function(st){
    var t=st.getAudioTracks()[0];
    window.__miMicTracks=[t];window.__miMicStream=st;
    t.enabled=!($hold||$muted);
-   var ps=(window.__miYieldSenders||[]).map(function(sn){
-     return sn.replaceTrack(t).catch(function(e){return 'err '+e;});});
+   (window.__miYieldSenders||[]).forEach(function(sn){
+     sn.replaceTrack(t).catch(function(e){window.__miMicResumeErr=''+e;});});
    if(window.__miEnsureMicAn)window.__miEnsureMicAn('keyboard-yield-resume');
-   return Promise.all(ps).then(function(r){
-    var bad=r.filter(function(x){return String(x).indexOf('err')===0;});
-    return 'ok='+(bad.length?0:1)+' resumed '+r.join(',');});
-  }).catch(function(e){return 'ok=0 resume-failed '+e;});
+  }).catch(function(e){window.__miMicResumeErr='resume-failed '+e;});
+  return 'ok=1 resuming';
  }catch(e){return 'ok=0 err '+e;}
 })()
 """

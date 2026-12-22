@@ -128,19 +128,22 @@ class AssistantSession(ctx: Context) : VoiceInteractionSession(ctx) {
             val r = Runnable { applyImeLayout(why, force) }
             kbSettle = r; h.postDelayed(r, 700); return
         }
-        // s12键盘态迟滞500ms+坞最小驻留(s133同症)
+        // 键盘态迟滞500ms只管键盘态翻转+让麦判定;网页上移布局即时落。
+        // 旧版迟滞把整套布局压住,键盘起来网页500ms不挪被盖、落下迟
+        // 撤,和改窗高顶IME叠加成起落循环。
+        var kbStable = true
         if (up0 != keyboardUpNow) {
             val nowKb = System.currentTimeMillis()
             if (kbCandidate != up0) { kbCandidate = up0; kbCandidateSince = nowKb }
             if (nowKb - kbCandidateSince < 500) {
+                kbStable = false
                 kbSettle?.let { h.removeCallbacks(it) }
                 val r = Runnable { applyImeLayout(why, force) }
-                kbSettle = r; h.postDelayed(r, 520 - (nowKb - kbCandidateSince)); return
-            }
-            kbCandidate = null
+                kbSettle = r; h.postDelayed(r, 520 - (nowKb - kbCandidateSince))
+            } else kbCandidate = null
         } else kbCandidate = null
         // v50面板态键盘起坞GONE落下恢复;s148网页态坞恒GONE只留网页
-        sessionKeyboardUp = up0
+        if (kbStable) sessionKeyboardUp = up0
         if (web0) dock?.visibility = View.GONE
         else if (Surface.current == SurfaceState.PANEL)
             dock?.visibility = if (up0) View.GONE else View.VISIBLE
@@ -152,11 +155,13 @@ class AssistantSession(ctx: Context) : VoiceInteractionSession(ctx) {
             val r = Runnable { applyImeLayout("去抖落几何", true) }
             imeSettle = r; h.postDelayed(r, 300); return
         }
-        val appliedKey = "$ime/$navPx/$web0/$safeLeftPx/$safeRightPx/$safeTopPx"
+        val appliedKey = "$ime/$navPx/$web0/$safeLeftPx/$safeRightPx/$safeTopPx/$kbStable"
         if (!force && appliedKey == lastImeKey) return // s12 insets同值不重排
         lastImeKey = appliedKey
         lastAppliedIme = ime
-        applyKeyboardLayout(KeyboardState(ime, up0, navPx, safeLeftPx, safeRightPx, safeTopPx), why)
+        // 未稳定时布局照落(网页上移跟手),键盘态认旧态不翻转不让麦
+        applyKeyboardLayout(KeyboardState(ime, if (kbStable) up0 else keyboardUpNow,
+            navPx, safeLeftPx, safeRightPx, safeTopPx), why)
     }
 
     /** s112唯一落点:坞/能量/webInset/边缘带/底带/panel/dock一处落,

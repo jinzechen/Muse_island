@@ -66,10 +66,10 @@ class DockActions(
 )
 
 object PanelMetrics {
-    const val SHEET_FRACTION = 0.644f
-    const val DOCK_H_DP = 78
-    const val DOCK_BOTTOM_DP = 14     // 距 bottomBase
-    const val INPUT_H_DP = 58
+    const val SHEET_FRACTION = 0.67f // s154瘦身:对话框多占
+    const val DOCK_H_DP = 68 // s154
+    const val DOCK_BOTTOM_DP = 10 // s154     // 距 bottomBase
+    const val INPUT_H_DP = 52 // s154
     const val GAP_DP = 10
     const val WEB_ENERGY_H_DP = 56   // 网页态坞上方能量条的条带,网页下沿让出它
 
@@ -126,24 +126,24 @@ class IslandPanel(ctx: Context, private val actions: PanelActions) : FrameLayout
             LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
 
         content.orientation = LinearLayout.VERTICAL
-        content.setPadding(dp(20), dp(8), dp(20), 0)
+        content.setPadding(dp(16), dp(4), dp(16), 0) // s154
         addView(content, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
 
         val handle = View(ctx).apply {
             background = roundedBg(IslandColors.withAlpha(Color.WHITE, 90), dp(3).toFloat())
         }
         content.addView(handle, LinearLayout.LayoutParams(dp(40), dp(5)).apply {
-            gravity = Gravity.CENTER_HORIZONTAL; bottomMargin = dp(6)
+            gravity = Gravity.CENTER_HORIZONTAL; bottomMargin = dp(4)
         })
 
         // 头行：助手 + 唯一一处状态 + 网页/收起。助手下面不再写第二行状态
         header.orientation = LinearLayout.HORIZONTAL
         header.gravity = Gravity.CENTER_VERTICAL
         avatar.contentDescription = "Muse"
-        header.addView(avatar, LinearLayout.LayoutParams(dp(60), dp(60)))
+        header.addView(avatar, LinearLayout.LayoutParams(dp(48), dp(48))) // s154头像瘦身标题不换行
         val statusCol = LinearLayout(ctx).apply {
             orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(14), 0, dp(6), 0)
+            setPadding(dp(10), 0, dp(4), 0)
         }
         val statusLine = LinearLayout(ctx).apply {
             orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
@@ -170,8 +170,8 @@ class IslandPanel(ctx: Context, private val actions: PanelActions) : FrameLayout
             LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
         // 头行三颗小圆（）：日志时间线、地球、向下箭头，控件一个字没有
         fun headBtn(icon: String, desc: String, act: () -> Unit): Button {
-            val b = iconOnlyButton(ctx, icon, desc, iconDp = 21)
-            b.layoutParams = LinearLayout.LayoutParams(dp(44), dp(44)).apply { leftMargin = dp(8) }
+            val b = iconOnlyButton(ctx, icon, desc, iconDp = 19) // s154图标小命中44不变
+            b.layoutParams = LinearLayout.LayoutParams(dp(44), dp(44)).apply { leftMargin = dp(4) }
             b.setOnClickListener { pressFeedback(it, actions.onInteract); act() }
             return b
         }
@@ -182,7 +182,7 @@ class IslandPanel(ctx: Context, private val actions: PanelActions) : FrameLayout
         header.addView(headBtn("globe", "露出官网网页，通话不断") { actions.onWeb() })
         header.addView(headBtn("chevron-down", "收起页面，通话转到灵动岛继续") { actions.onCollapse() })
         content.addView(header, LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.MATCH_PARENT, dp(78)))
+            LinearLayout.LayoutParams.MATCH_PARENT, dp(60))) // s154头行瘦身
 
         // 加载/错误横幅：只吃对话的高度，官网灰白错误页到不了用户眼前
         banner.orientation = LinearLayout.VERTICAL
@@ -201,8 +201,8 @@ class IslandPanel(ctx: Context, private val actions: PanelActions) : FrameLayout
         bannerWeb.visibility = GONE
         bannerWeb.setOnClickListener { pressFeedback(it, actions.onInteract); actions.onWeb() }
         val bannerRow = LinearLayout(ctx).apply { orientation = LinearLayout.HORIZONTAL }
-        bannerRow.addView(bannerRetry, LinearLayout.LayoutParams(dp(52), dp(52)))
-        bannerRow.addView(bannerWeb, LinearLayout.LayoutParams(dp(52), dp(52)).apply {
+        bannerRow.addView(bannerRetry, LinearLayout.LayoutParams(dp(44), dp(44)))
+        bannerRow.addView(bannerWeb, LinearLayout.LayoutParams(dp(44), dp(44)).apply {
             leftMargin = dp(10)
         })
         banner.addView(bannerRow, LinearLayout.LayoutParams(
@@ -219,7 +219,7 @@ class IslandPanel(ctx: Context, private val actions: PanelActions) : FrameLayout
             LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
 
         content.addView(energyBar, LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.MATCH_PARENT, dp(62)).apply { topMargin = dp(2) })
+            LinearLayout.LayoutParams.MATCH_PARENT, dp(36)).apply { topMargin = dp(2) }) // s154能量条压矮
 
         // 中间一排圆钮（ 的那排，录音转文字那颗按用户更正没了）：
         // 笔圈、看当前窗口、提取当前屏幕文字、录音开关。「更多」展开排
@@ -227,7 +227,7 @@ class IslandPanel(ctx: Context, private val actions: PanelActions) : FrameLayout
         actionRow.orientation = LinearLayout.HORIZONTAL
         actionRow.gravity = Gravity.CENTER
         fun round(icon: String, desc: String, act: () -> Unit): Button {
-            val btn = iconOnlyButton(ctx, icon, desc, iconDp = 27)
+            val btn = iconOnlyButton(ctx, icon, desc, iconDp = 22) // s154
             btn.setOnClickListener { pressFeedback(it, actions.onInteract); act() }
             return btn
         }
@@ -237,25 +237,25 @@ class IslandPanel(ctx: Context, private val actions: PanelActions) : FrameLayout
             "提取当前屏幕文字，点了才读当下这一屏，结果进对话流") { actions.onExtract() }
         recordingBtn = round("record-pause", "暂停守护录音") { actions.onToggleRecording() }
         for ((i, btn) in listOf(crop, look, extract, recordingBtn).withIndex()) {
-            actionRow.addView(btn, LinearLayout.LayoutParams(dp(64), dp(64)).apply {
-                if (i > 0) leftMargin = dp(16)
+            actionRow.addView(btn, LinearLayout.LayoutParams(dp(48), dp(48)).apply { // s154命中48≥44
+                if (i > 0) leftMargin = dp(20)
             })
         }
         content.addView(actionRow, LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.MATCH_PARENT, dp(64)).apply { topMargin = dp(8) })
+            LinearLayout.LayoutParams.MATCH_PARENT, dp(48)).apply { topMargin = dp(4) }) // s154
 
         // 输入胶囊：锚在面板底部、通话坞正上方，键盘来时整组一起骑上去。
         // 里面只有加号、打字、发送——电平点阵删了，波形不进输入框
         inputRow.orientation = LinearLayout.HORIZONTAL
         inputRow.gravity = Gravity.CENTER_VERTICAL
-        inputRow.background = roundedBg(IslandColors.GLASS_FILL, dp(29).toFloat(),
+        inputRow.background = roundedBg(IslandColors.GLASS_FILL, dp(26).toFloat(),
             IslandColors.BORDER_SOFT, dp(1))
-        inputRow.setPadding(dp(7), dp(5), dp(7), dp(5))
+        inputRow.setPadding(dp(6), dp(4), dp(6), dp(4))
         inputRow.setOnClickListener { showKeyboard() }
         if (actions.onPlus != null) {
             val plus = iconOnlyButton(ctx, "plus", "选照片或文件发给助手", IslandColors.GRAY_BTN, IslandColors.TEXT, iconDp = 22)
             plus.setOnClickListener { pressFeedback(it, actions.onInteract); actions.onPlus.invoke() }
-            inputRow.addView(plus, LinearLayout.LayoutParams(dp(46), dp(46)))
+            inputRow.addView(plus, LinearLayout.LayoutParams(dp(44), dp(44)))
         }
         input = EditText(ctx).apply {
             hint = "打字和助手说话"
@@ -281,9 +281,9 @@ class IslandPanel(ctx: Context, private val actions: PanelActions) : FrameLayout
         inputRow.addView(input, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
         val send = iconOnlyButton(ctx, "send", "发送", IslandColors.YELLOW, Color.BLACK, iconDp = 22, stroke = 0)
         send.setOnClickListener { pressFeedback(it, actions.onInteract); submitInput() }
-        inputRow.addView(send, LinearLayout.LayoutParams(dp(46), dp(46)))
+        inputRow.addView(send, LinearLayout.LayoutParams(dp(44), dp(44)))
         addView(inputRow, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
-            gravity = Gravity.BOTTOM; leftMargin = dp(20); rightMargin = dp(20)
+            gravity = Gravity.BOTTOM; leftMargin = dp(16); rightMargin = dp(16)
         })
         inputRow.addOnLayoutChangeListener { _, _, top, _, bottom, _, oTop, _, oBottom ->
             if (bottom - top != oBottom - oTop) { // 输入长高，对话让位同步
@@ -354,10 +354,10 @@ class IslandPanel(ctx: Context, private val actions: PanelActions) : FrameLayout
         // 键盘落下整套恢复。HIG virtual-keyboards:重要界面保持可见。
         actionRow.visibility = if (keyboard) GONE else VISIBLE
         energyBar.visibility = if (keyboard) GONE else VISIBLE
-        (energyBar.layoutParams as LinearLayout.LayoutParams).height = dp(62)
-        (header.layoutParams as LinearLayout.LayoutParams).height = dp(if (keyboard) 64 else 78)
+        (energyBar.layoutParams as LinearLayout.LayoutParams).height = dp(36) // s154
+        (header.layoutParams as LinearLayout.LayoutParams).height = dp(if (keyboard) 56 else 60) // s154
         (avatar.layoutParams as LinearLayout.LayoutParams).apply {
-            width = dp(if (keyboard) 58 else 72); height = width
+            width = dp(if (keyboard) 44 else 48); height = width // s154
         }
         // 坞在面板外面，面板底部给它留座：输入锚在坞正上方，内容再让开输入
         val dockTopFromSheetBottom = dp(PanelMetrics.DOCK_BOTTOM_DP + PanelMetrics.DOCK_H_DP) -
@@ -463,7 +463,7 @@ class IslandPanel(ctx: Context, private val actions: PanelActions) : FrameLayout
     fun setRecordingPaused(paused: Boolean) {
         // 形态跟真状态走：暂停着是实心录音点（点了恢复），录着是暂停形
         setButtonIcon(recordingBtn, if (paused) "record" else "record-pause",
-            IslandColors.TEXT, 27)
+            IslandColors.TEXT, 22)
         recordingBtn.contentDescription = if (paused) "录音暂停着，点这里恢复录音" else "暂停守护录音"
     }
 }
@@ -491,7 +491,7 @@ class IslandCallDock(ctx: Context, private val actions: DockActions) : FrameLayo
             LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
         val row = LinearLayout(ctx).apply {
             orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER
-            setPadding(dp(11), dp(11), dp(11), dp(11))
+            setPadding(dp(8), dp(8), dp(8), dp(8)) // s154坞瘦身
         }
         //  的坞：暂停、静音两颗灰圆，挂断是稍大的红圆拉开一点
         holdBtn = iconOnlyButton(ctx, "pause", "暂停听，通话还连着",
@@ -504,8 +504,8 @@ class IslandCallDock(ctx: Context, private val actions: DockActions) : FrameLayo
         muteBtn.setOnClickListener { pressFeedback(it, actions.onInteract); if (textMode) actions.onSwipeUp() else actions.onMute() }
         hangBtn.setOnClickListener { pressFeedback(it, actions.onInteract); actions.onHangUp() }
         row.gravity = Gravity.CENTER
-        row.addView(holdBtn, LinearLayout.LayoutParams(dp(56), dp(56)))
-        row.addView(muteBtn, LinearLayout.LayoutParams(dp(56), dp(56)).apply {
+        row.addView(holdBtn, LinearLayout.LayoutParams(dp(52), dp(52)))
+        row.addView(muteBtn, LinearLayout.LayoutParams(dp(52), dp(52)).apply {
             leftMargin = dp(28); rightMargin = dp(44)   // 破坏性键单独拉开
         })
         row.addView(hangBtn, LinearLayout.LayoutParams(dp(60), dp(60)))
@@ -560,7 +560,7 @@ class IslandCallDock(ctx: Context, private val actions: DockActions) : FrameLayo
         lp.width = LayoutParams.MATCH_PARENT
         lp.height = dp(PanelMetrics.DOCK_H_DP)
         lp.gravity = Gravity.BOTTOM
-        lp.leftMargin = dp(20); lp.rightMargin = dp(20)
+        lp.leftMargin = dp(16); lp.rightMargin = dp(16)
         lp.bottomMargin = base + dp(PanelMetrics.DOCK_BOTTOM_DP)
         layoutParams = lp
     }

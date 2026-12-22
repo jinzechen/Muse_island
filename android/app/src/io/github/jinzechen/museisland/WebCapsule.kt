@@ -33,6 +33,10 @@ class WebCapsule private constructor(c: Context) {
     private val ctx: Context = c.applicationContext
     private val main = Handler(Looper.getMainLooper())
     private var web: WebView? = null
+    // 容器当窗根,WebView 是子视图。键盘避让只改子视图 margin 整块上移,
+    // 窗口几何恒定、网页高度不变。旧版 WebView 本人是窗根,改窗高顶掉
+    // IME,键盘起落循环+拼音被吞。
+    private var webRoot: android.widget.FrameLayout? = null
     private var started = false
     @Volatile private var lastText = ""
     @Volatile private var lastUrl = ""
@@ -352,8 +356,13 @@ class WebCapsule private constructor(c: Context) {
                 // 全屏(frame=[0,152][1280,2707], canOcclude=true),NOT_TOUCHABLE 让触摸
                 // 能穿过去,但 Google 密码管理这类敏感页会拒绝被遮挡的触摸,整页点不动。
                 p.x = -w - 4; p.y = 0; p.alpha = 0.01f // 全屏外,连2px边都不留,免得敏感页判部分遮挡
+                val root = android.widget.FrameLayout(ctx)
+                root.addView(wv, android.widget.FrameLayout.LayoutParams(
+                    android.widget.FrameLayout.LayoutParams.MATCH_PARENT,
+                    android.widget.FrameLayout.LayoutParams.MATCH_PARENT))
+                webRoot = root
                 try {
-                    wm.addView(wv, p)
+                    wm.addView(root, p)
                     Log.i(TAG, "resident webview attached offscreen")
                 } catch (e: Exception) {
                     Log.w(TAG, "overlay attach failed, draw-only mode", e)
@@ -905,10 +914,10 @@ class WebCapsule private constructor(c: Context) {
         main.post {
             if (v != null) {
                 try { (v.parent as? android.view.ViewGroup)?.removeView(v) } catch (ignored: Exception) {}
-                try { (ctx.getSystemService(Context.WINDOW_SERVICE) as WindowManager).removeView(v) } catch (ignored: Exception) {}
+                try { webRoot?.let { (ctx.getSystemService(Context.WINDOW_SERVICE) as WindowManager).removeView(it) } } catch (ignored: Exception) {}
                 try { v.destroy() } catch (ignored: Exception) {}
             }
-            web = null; started = false; borrowed = false; pageReady = false
+            web = null; webRoot = null; started = false; borrowed = false; pageReady = false
             pollInFlight = false; pollInFlightSince = 0L
             healthy = false; healthReason = "rebuilding"
             start()
@@ -934,18 +943,33 @@ class WebCapsule private constructor(c: Context) {
     @Volatile private var cardH = 0
 
     private var insetSettle: Runnable? = null
+    @Volatile private var lastWinH = 0
+    /** 网页整块上移避键盘,高度不变。只改子视图上下 margin 同步负移,
+     *  连 updateViewLayout 都不碰窗——改窗几何顶掉 IME 是键盘起落
+     *  循环+吞字病根。 */
+    private fun applyInsetMargin() {
+        val wv = web ?: return
+        val lp = wv.layoutParams as? android.widget.FrameLayout.LayoutParams ?: return
+        if (lp.topMargin != -webBottomInsetPx) {
+            lp.topMargin = -webBottomInsetPx
+            lp.bottomMargin = -webBottomInsetPx
+            wv.layoutParams = lp
+        }
+        if (lastWinH > 0) cardH = lastWinH
+        RunLog.i("布局", "网页上移避键盘 上移=" + webBottomInsetPx +
+            " h=" + cardH + " 窗高恒定=" + lastWinH)
+    }
     fun setWebBottomInset(px: Int) {
         if (px == webBottomInsetPx) return
         val delta = kotlin.math.abs(px - webBottomInsetPx)
         webBottomInsetPx = px
         if (!borrowed) return
-        // Coalesce IME inset jitter: relayout per frame restarts the
-        // input connection and typing breaks. Big jump now, small
-        // changes settle 160ms.
         insetSettle?.let { main.removeCallbacks(it) }
-        if (delta > 96) main.post { if (borrowed) layoutCard() }
-        else { val r = Runnable { if (borrowed) layoutCard() }
-            insetSettle = r; main.postDelayed(r, 160) }
+        if (delta > 96) main.post { if (borrowed) applyInsetMargin() }
+        else {
+            val r = Runnable { if (borrowed) applyInsetMargin() }
+            insetSettle = r; main.postDelayed(r, 160)
+        }
     }
 
     /**
@@ -971,9 +995,10 @@ class WebCapsule private constructor(c: Context) {
                 val b = wm.maximumWindowMetrics.bounds; real.set(b.width(), b.height())
             } else @Suppress("DEPRECATION") wm.defaultDisplay.getRealSize(real)
         } catch (ignored: Exception) {}
-        val h = (real.y - webBottomInsetPx - top).coerceAtLeast((160 * dm.density).toInt())
+        val winH = (real.y - top).coerceAtLeast((160 * dm.density).toInt())
+        val h = winH // 网页整块上移避键盘,高度不变
         RunLog.i("布局", "网页几何 真屏=" + real.x + "x" + real.y + " dm=" + dm.widthPixels +
-            "x" + dm.heightPixels + " top=" + top + " h=" + h + " 下沿距底=" + webBottomInsetPx)
+            "x" + dm.heightPixels + " top=" + top + " h=" + h + " 网页上移=" + webBottomInsetPx + " 窗高恒定=" + winH)
         // 上游 v39 键盘病根：这扇窗以前只有 LAYOUT_IN_SCREEN，没写
         // softInputMode（悬浮窗默认 adjustPan，键盘一来系统平移整窗）、
         // 也没 NOT_TOUCH_MODAL；更要命的是会话窗层级在它上面且可
@@ -982,7 +1007,7 @@ class WebCapsule private constructor(c: Context) {
         // （AssistantSession.setSessionFocusable），这里把模式写死：
         // ADJUST_NOTHING 不平移不缩放，避让靠 insets 手工内缩。
         val cardWidth = (real.x - webSafeLeftPx - webSafeRightPx).coerceAtLeast((160 * dm.density).toInt())
-        val p = WindowManager.LayoutParams(cardWidth, h,
+        val p = WindowManager.LayoutParams(cardWidth, winH,
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
             WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
                 WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,
@@ -991,10 +1016,16 @@ class WebCapsule private constructor(c: Context) {
             WindowManager.LayoutParams.SOFT_INPUT_STATE_UNSPECIFIED
         p.gravity = Gravity.TOP or Gravity.START
         p.x = webSafeLeftPx; p.y = top; p.alpha = 1f // s112左右安全区(挖孔)
-        cardW = cardWidth; cardH = h
+        cardW = cardWidth; cardH = h; lastWinH = winH
         predictiveReset()
-        wv.alpha = 1f; wv.visibility = View.VISIBLE; wv.layoutParams = p
-        wm.updateViewLayout(wv, p)
+        val root = webRoot ?: return false
+        root.alpha = 1f
+        wv.alpha = 1f; wv.visibility = View.VISIBLE
+        wv.layoutParams = android.widget.FrameLayout.LayoutParams(
+            android.widget.FrameLayout.LayoutParams.MATCH_PARENT,
+            android.widget.FrameLayout.LayoutParams.MATCH_PARENT).apply {
+            topMargin = -webBottomInsetPx; bottomMargin = -webBottomInsetPx }
+        wm.updateViewLayout(root, p)
         // exclusion 照样设，免费的：探针判断 HyperOS 大概率不认（左右边缘
         // 归小米 FSG），认了是赚、不认不亏，正确性不押在它身上。AOSP 每边
         // 最多认 200dp 高，所以只盖中段，整条设了反而整条被忽略
@@ -1251,7 +1282,7 @@ class WebCapsule private constructor(c: Context) {
                     WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
                 PixelFormat.TRANSLUCENT)
             p.gravity = Gravity.TOP or Gravity.START; p.x = -w - 4; p.y = 0; p.alpha = 0.01f // 全屏外,连2px边都不留,免得敏感页判部分遮挡
-            wv.alpha = 0.01f; wv.layoutParams = p
+            wv.alpha = 0.01f; webRoot?.alpha = 0.01f
             // 屏外就 INVISIBLE，通话不通话都一样（卡顿）。旧写法没通话
             // 时恢复屏外可见，等于常年给一块没人看的 412x800 页面出帧，官网
             // 的 CSS 动画和 canvas 全在抢核。Chromium 里 View 可见性不影响
@@ -1261,7 +1292,7 @@ class WebCapsule private constructor(c: Context) {
             wv.visibility = if (System.currentTimeMillis() < effectiveWakeUntil())
                 View.VISIBLE else View.INVISIBLE
             try { wv.onResume(); wv.resumeTimers() } catch (ignored: Exception) {}
-            wm.updateViewLayout(wv, p); borrowed = false
+            webRoot?.let { wm.updateViewLayout(it, p) }; borrowed = false
             onWebImeInset?.invoke(0) // v45:网页键盘高度清零
             editableFocused = false; selectionActive = false
             try { wv.evaluateJavascript("window.__miCardVis=0", null) } catch (ignored: Exception) {}
@@ -1310,7 +1341,7 @@ class WebCapsule private constructor(c: Context) {
             val islandH = IslandGate.islandHeightPx
             val top = maxOf(if (islandH > 0) islandH else (88 * dm.density).toInt(),
                 (80 * dm.density).toInt()) + (4 * dm.density).toInt()
-            val y = rawY - top
+            val y = rawY - top + webBottomInsetPx // 网页上移,本地坐标加回
             if (y < 0) return@post
             val now = android.os.SystemClock.uptimeMillis()
             try {
@@ -1328,7 +1359,7 @@ class WebCapsule private constructor(c: Context) {
             val islandH = IslandGate.islandHeightPx
             val top = maxOf(if (islandH > 0) islandH else (88 * dm.density).toInt(),
                 (80 * dm.density).toInt()) + (4 * dm.density).toInt()
-            val x = rawX; val y = rawY - top
+            val x = rawX; val y = rawY - top + webBottomInsetPx // 网页上移 + webBottomInsetPx // 网页上移,本地坐标加回
             if (y < 0) return@post
             val now = android.os.SystemClock.uptimeMillis()
             try {
@@ -1430,10 +1461,10 @@ class WebCapsule private constructor(c: Context) {
                         }
                         stage == "低alpha" && System.currentTimeMillis() - t0 > 900 &&
                             !borrowed && r.startsWith("hidden") && gen == sendLeaseGen -> {
-                            try { val lp = wv.layoutParams as WindowManager.LayoutParams
-                                lp.alpha = 1f; wv.alpha = 1f
+                            try { val lp = webRoot?.layoutParams as WindowManager.LayoutParams
+                                lp.alpha = 1f; wv.alpha = 1f; webRoot?.alpha = 1f
                                 (ctx.getSystemService(Context.WINDOW_SERVICE) as WindowManager)
-                                    .updateViewLayout(wv, lp) } catch (ignored: Exception) {}
+                                    .updateViewLayout(webRoot, lp) } catch (ignored: Exception) {}
                             RunLog.w("发送", "低alpha露出仍hidden,降级短暂真露出等证据(明说,不盲注) " + r)
                             main.postDelayed({ probe("真露出", n + 1) }, 250)
                         }
@@ -1464,8 +1495,8 @@ class WebCapsule private constructor(c: Context) {
                     PixelFormat.TRANSLUCENT)
                 lp.gravity = Gravity.TOP or Gravity.START
                 lp.x = webSafeLeftPx; lp.y = (92 * dm.density).toInt(); lp.alpha = 0.01f
-                wv.alpha = 0.01f; wv.visibility = View.VISIBLE; wv.layoutParams = lp
-                wm.updateViewLayout(wv, lp); sendLeaseActive = true; sendLeaseOwner = why
+                wv.alpha = 0.01f; webRoot?.alpha = 0.01f; wv.visibility = View.VISIBLE
+                webRoot?.let { wm.updateViewLayout(it, lp) }; sendLeaseActive = true; sendLeaseOwner = why
                 try { wv.onResume(); wv.resumeTimers() } catch (ignored: Exception) {}
                 // s12租约露出不抢焦点:先等窗自己拿到focus,900ms还没有才请求一次
                 RunLog.i("发送", "发送租约露出(屏内低alpha不可触) why=" + why + " gen=" + gen)
@@ -1502,7 +1533,8 @@ class WebCapsule private constructor(c: Context) {
                     WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
                 PixelFormat.TRANSLUCENT)
             lp.gravity = Gravity.TOP or Gravity.START; lp.x = -w - 4; lp.y = 0; lp.alpha = 0.01f
-            wv.alpha = 0.01f; wv.layoutParams = lp; wm.updateViewLayout(wv, lp)
+            wv.alpha = 0.01f; webRoot?.alpha = 0.01f
+            webRoot?.let { wm.updateViewLayout(it, lp) }
             RunLog.i("发送", "发送租约退回屏外,焦点还给长按页")
         } catch (e: Exception) { RunLog.w("发送", "发送租约恢复失败:" + e.message) }
     }
@@ -1614,7 +1646,7 @@ class WebCapsule private constructor(c: Context) {
                 if (!wv.isAttachedToWindow) {
                     try {
                         (ctx.getSystemService(Context.WINDOW_SERVICE) as WindowManager)
-                            .addView(wv, wv.layoutParams)
+                            .addView(webRoot, webRoot?.layoutParams)
                         RunLog.i("网页", "网页窗当初没加上,我重新加了一次")
                     } catch (e: Exception) { RunLog.w("网页", "重新加窗没成：" + e.message) }
                 }
@@ -1655,7 +1687,7 @@ class WebCapsule private constructor(c: Context) {
                         return@takeFullShotCoded
                     }
                     try {
-                        val lp = wv.layoutParams as? WindowManager.LayoutParams
+                        val lp = webRoot?.layoutParams as? WindowManager.LayoutParams
                         val x0 = (lp?.x ?: 0); val y0 = (lp?.y ?: 0)
                         val cw = if (cardW > 0) cardW else bmp.width
                         val ch = if (cardH > 0) cardH else bmp.height
@@ -1712,13 +1744,12 @@ class WebCapsule private constructor(c: Context) {
             // 同帧连发会被合并成一次relayout等于没发(旧alpha阶梯的病)。
             fun heightEdge(then: () -> Unit) {
                 try {
-                    val wm = ctx.getSystemService(Context.WINDOW_SERVICE) as WindowManager
-                    val lp = wv.layoutParams as? WindowManager.LayoutParams
+                    val lp = wv.layoutParams as? android.widget.FrameLayout.LayoutParams
                     if (lp == null || cardH <= 0) { then(); return }
-                    lp.height = cardH - 1; wm.updateViewLayout(wv, lp)
+                    lp.bottomMargin = -webBottomInsetPx + 1; wv.layoutParams = lp
                     wv.postOnAnimation {
                         try {
-                            lp.height = cardH; wm.updateViewLayout(wv, lp)
+                            lp.bottomMargin = -webBottomInsetPx; wv.layoutParams = lp
                             wv.onResume(); wv.resumeTimers(); wv.requestLayout()
                             wv.postInvalidateOnAnimation()
                         } catch (ignored: Exception) {}
@@ -1757,13 +1788,12 @@ class WebCapsule private constructor(c: Context) {
             }
             fun stageBigResize(then: () -> Unit) {
                 try {
-                    val wm = ctx.getSystemService(Context.WINDOW_SERVICE) as WindowManager
-                    val lp = wv.layoutParams as? WindowManager.LayoutParams
+                    val lp = wv.layoutParams as? android.widget.FrameLayout.LayoutParams
                     if (lp == null || cardH <= 0) { then(); return }
-                    lp.height = cardH * 2 / 3; wm.updateViewLayout(wv, lp)
+                    lp.bottomMargin = -webBottomInsetPx + cardH / 3; wv.layoutParams = lp
                     main.postDelayed({
                         try {
-                            lp.height = cardH; wm.updateViewLayout(wv, lp)
+                            lp.bottomMargin = -webBottomInsetPx; wv.layoutParams = lp
                             wv.onResume(); wv.resumeTimers(); wv.requestLayout()
                             wv.postInvalidateOnAnimation()
                         } catch (ignored: Exception) {}
@@ -1792,14 +1822,14 @@ class WebCapsule private constructor(c: Context) {
                 // 摘窗重加：surface/ViewRootImpl 真重建。只非通话走到这。
                 try {
                     val wm = ctx.getSystemService(Context.WINDOW_SERVICE) as WindowManager
-                    val lp = wv.layoutParams as? WindowManager.LayoutParams
+                    val lp = webRoot?.layoutParams as? WindowManager.LayoutParams
                     if (lp == null) { then(); return }
-                    wm.removeView(wv)
+                    wm.removeView(webRoot)
                     RunLog.i("网页", "黑屏阶梯:摘窗了,150ms 后重加(非通话)")
                     main.postDelayed({
                         var ok = false
                         for (attempt in 1..2) {
-                            try { wm.addView(wv, lp); ok = true; break }
+                            try { wm.addView(webRoot, lp); ok = true; break }
                             catch (e: Exception) {
                                 RunLog.w("网页", "摘窗重加第" + attempt + "次失败：" + e.message)
                             }
@@ -1911,7 +1941,7 @@ class WebCapsule private constructor(c: Context) {
             PixelFormat.TRANSLUCENT)
         lp.gravity = Gravity.TOP or Gravity.START
         lp.alpha = 1f
-        (web?.layoutParams as? WindowManager.LayoutParams)?.let { lp.x = it.x; lp.y = it.y }
+        (webRoot?.layoutParams as? WindowManager.LayoutParams)?.let { lp.x = it.x; lp.y = it.y }
         try {
             (ctx.getSystemService(Context.WINDOW_SERVICE) as WindowManager).addView(box, lp)
             hintView = box
@@ -1941,7 +1971,11 @@ class WebCapsule private constructor(c: Context) {
      * 读到的已经是新状态，会把对错记到别人头上。结果只认 ok=1。
      */
     /** 键盘起落让麦：只在真通话时动页面麦轨，没通话什么都不做。 */
+    @Volatile private var micYieldState: Boolean? = null
     fun micYieldForKeyboard(keyboardUp: Boolean) {
+        // 三调用方同态去重,文字态无轨不造麦搅键盘
+        if (micYieldState == keyboardUp) return
+        micYieldState = keyboardUp
         // s113僵尸轨也停:不在通话也执行,页面没麦轨时JS回ok=1 no-tracks
         main.post {
             val wv = web ?: return@post
