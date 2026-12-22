@@ -84,13 +84,18 @@ class FilePickerActivity : Activity() {
         RunLog.i("上传", "选择器回来 result=" + (if (resultCode == RESULT_OK) "OK" else "取消") +
             " 文件" + (uris?.size ?: 0) + "个 原生模式=" + intent.getBooleanExtra("native", false))
         val picked = uris?.firstOrNull()
-        if (intent.getBooleanExtra("native", false) && picked != null) {
+        if (intent.getBooleanExtra("native", false) && uris != null && uris.isNotEmpty()) {
             // 原生加号：只拷用户亲手选中的这一个进发送队列，拷完才撤任务
             // （Uri 授权挂在这次回路上）。后台经已登录页面发送，全程不进
             // 网页、不断通话不静音。超限/类型不对的人话留给长按页上屏
             Thread {
-                val notice = try { SendQueue.enqueuePickedFile(applicationContext, picked) }
-                    catch (e: Exception) { "这个文件我没处理成（" + e.javaClass.simpleName + "），没发。" }
+                val notices = ArrayList<String>()
+                for (u in uris.take(10)) {
+                    try { SendQueue.enqueuePickedFile(applicationContext, u)?.let { notices.add(it) } }
+                    catch (e: Exception) { notices.add("有一个文件没处理成，没发。") }
+                }
+                if (uris.size > 10) notices.add("一次最多发 10 个，多出来的没发。")
+                val notice = if (notices.isEmpty()) null else notices.joinToString(" ")
                 if (notice != null) pendingNotice = notice
                 main.post { finishWith(null, "原生选好了") }
             }.apply { isDaemon = true }.start()
@@ -180,7 +185,7 @@ class FilePickerActivity : Activity() {
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             i.putExtra("native", true)
             i.putExtra("types", FilePolicy.pickerTypes())
-            i.putExtra("multi", false)
+            i.putExtra("multi", true)
             val started = try { ctx.startActivity(i); true }
                 catch (e: Exception) { Log.w(TAG, "showNative", e); false }
             if (!started) {

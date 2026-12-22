@@ -171,12 +171,13 @@ class IslandAvatarView(ctx: Context) : FrameLayout(ctx) {
         // 槽里也有一座岛，不闪黑块更不空白
         addView(drawn, LayoutParams(-1, -1))
         addView(image, LayoutParams(-1, -1))
-        texture.isOpaque = false
+        texture.isOpaque = true // transparent TextureView + YUV decode greens in small windows
         addView(texture, LayoutParams(-1, -1))
         image.visibility = GONE
         texture.visibility = GONE
         texture.surfaceTextureListener = object : TextureView.SurfaceTextureListener {
             override fun onSurfaceTextureAvailable(st: SurfaceTexture, w: Int, h: Int) {
+                if (w > 0 && h > 0) st.setDefaultBufferSize(w, h)
                 surface = Surface(st)
                 val key = shownKey
                 shownKey = ""           // 表面刚到，把该播的真播起来

@@ -806,10 +806,19 @@ class WebCapsule private constructor(c: Context) {
     @Volatile private var cardW = 0
     @Volatile private var cardH = 0
 
+    private var insetSettle: Runnable? = null
     fun setWebBottomInset(px: Int) {
         if (px == webBottomInsetPx) return
+        val delta = kotlin.math.abs(px - webBottomInsetPx)
         webBottomInsetPx = px
-        if (borrowed) main.post { if (borrowed) layoutCard() }
+        if (!borrowed) return
+        // Coalesce IME inset jitter: relayout per frame restarts the
+        // input connection and typing breaks. Big jump now, small
+        // changes settle 160ms.
+        insetSettle?.let { main.removeCallbacks(it) }
+        if (delta > 96) main.post { if (borrowed) layoutCard() }
+        else { val r = Runnable { if (borrowed) layoutCard() }
+            insetSettle = r; main.postDelayed(r, 160) }
     }
 
     /**

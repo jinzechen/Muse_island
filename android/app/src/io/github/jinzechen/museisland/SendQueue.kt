@@ -373,7 +373,7 @@ object SendQueue {
         } catch (e: Exception) { null } ?: return "「$name」我读不出来（可能被移走了），没发。"
         FilePolicy.rejectReason(name, mime, raw.size.toLong())?.let { return it }
         var data = raw; var outMime = mime; var outName = name; var note = ""
-        if (raw.size > FilePolicy.MAX_BYTES) {
+        if (raw.size > FilePolicy.MAX_BYTES && FilePolicy.isImage(mime)) { // video/audio/doc pass through within cap (video 24MB), only images recompress
             // 只有大图能走到这：压到 1600px 的 JPEG，压不动就如实拒
             val bmp = try {
                 val o = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
@@ -1055,10 +1055,10 @@ object SendQueue {
             State.QUEUED -> when {
                 e.reason.isEmpty() -> "排队中"
                 // 卡住原因上屏，撞了几次也说清；后面的话不会陪着等
-                e.waitHits >= QueuePolicy.YIELD_HITS -> "等条件 · " +
-                    humanReason(e.reason, e.lastInCall) + "（撞了 " + e.waitHits +
-                    " 次，我让后面的话先走了，这条还留着）"
-                else -> "排队中 · " + humanReason(e.reason, e.lastInCall)
+                e.reason == "composer-has-draft" -> "等你发完输入框里的话，我再发这条"
+                e.reason == "composer-has-attachment" || e.reason == "own-attachment-stuck" ->
+                    "输入框里有附件挡着，点下面清理就能接着发"
+                else -> "排队中"
             }
             State.SENDING -> if (e.clickedAt > 0) "已经点发送了，等官网对话确认"
                 else "发送中"
