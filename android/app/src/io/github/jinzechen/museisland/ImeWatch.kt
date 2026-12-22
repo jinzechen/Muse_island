@@ -1,0 +1,35 @@
+package io.github.jinzechen.museisland
+
+import android.graphics.Rect
+import android.view.accessibility.AccessibilityWindowInfo
+
+/**
+ * 键盘真高度的唯一可信源（v40 键盘干涉病根）。
+ * 官方文档明说 FLAG_NOT_FOCUSABLE 窗在软键盘层之上：v39 网页态会话窗
+ * 让焦点后正压在键盘上，坞/能量条/不透明底带盖住下半截键盘；而且
+ * NOT_FOCUSABLE 窗收不到 IME insets（会话 ime=0），网页 overlay 的
+ * insets 在 HyperOS 上也不报，避让数一直是 0，坞就没骑上去。
+ * 学开源 ScreenSaathi：悬浮窗看不见键盘就读无障碍窗口表
+ * TYPE_INPUT_METHOD 的 bounds，那是唯一能看见所有窗的位置。
+ */
+object ImeWatch {
+    @Volatile var heightPx = 0
+        private set
+    val listeners = java.util.concurrent.CopyOnWriteArrayList<(Int) -> Unit>()
+
+    fun update(windows: List<AccessibilityWindowInfo>, screenH: Int) {
+        var h = 0
+        for (w in windows) {
+            if (w.type != AccessibilityWindowInfo.TYPE_INPUT_METHOD) continue
+            val r = Rect(); w.getBoundsInScreen(r)
+            // 只认贴底的键盘窗；悬浮小键盘/候选条不算整键盘
+            if (r.height() > 0 && screenH > 0 && r.bottom >= screenH - 4)
+                h = maxOf(h, r.height())
+        }
+        if (h != heightPx) {
+            heightPx = h
+            RunLog.i("键盘", "IME窗高=" + h + "px（无障碍窗口表）")
+            for (l in listeners) try { l(h) } catch (ignored: Exception) {}
+        }
+    }
+}

@@ -26,23 +26,39 @@ class WebEdgeStripView(
     private val side: EdgeGestures.Swipe,
     private val onClaim: () -> Unit,
     // 带里点按转发给网页：没成立的短点按原样补给 WebView
-    private val onTap: ((Float, Float) -> Unit)? = null
+    private val onTap: ((Float, Float) -> Unit)? = null,
+    // 上游 v39：带里长按选字。按住不动过长按线就把整串触摸转发给
+    // 网页，不再整串吃掉——贴边文字以前长按永远选不中、复制弹不出来。
+    private val onStream: ((Int, Float, Float) -> Unit)? = null
 ) : View(ctx) {
     private var downX = 0f
     private var downY = 0f
     private var downAt = 0L
     private var claimed = false
     private var rejected = false
+    private var streaming = false   // 长按成立，整串已转交网页选字
 
     override fun onTouchEvent(e: MotionEvent): Boolean {
         val d = resources.displayMetrics.density
         when (e.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
                 downX = e.rawX; downY = e.rawY; downAt = e.eventTime
-                claimed = false; rejected = false
+                claimed = false; rejected = false; streaming = false
                 RunLog.i("按钮", "原生边缘带 DOWN " + side + " x=" + (e.rawX / d).toInt() + "dp")
             }
             MotionEvent.ACTION_MOVE -> {
+                if (streaming) { onStream?.invoke(e.actionMasked, e.rawX, e.rawY); return true }
+                // 长按选字：按住 >450ms 且没挪出 12dp，整串转交网页，
+                // 先补一记 DOWN 让网页从长按点起选，之后 MOVE/UP 原样转发
+                if (!claimed && onStream != null && e.eventTime - downAt > 450 &&
+                    kotlin.math.abs(e.rawX - downX) / d < 12f &&
+                    kotlin.math.abs(e.rawY - downY) / d < 12f) {
+                    streaming = true
+                    RunLog.i("按钮", "原生边缘带长按转交网页选字 " + side)
+                    onStream.invoke(MotionEvent.ACTION_DOWN, downX, downY)
+                    onStream.invoke(MotionEvent.ACTION_MOVE, e.rawX, e.rawY)
+                    return true
+                }
                 // 角落跨轴：左右带中段底端上滑、上下带横滑，纵/横判定
                 // 拒了整串会被吃。占优方向够远也认退出。
                 if (!claimed) {
@@ -77,6 +93,11 @@ class WebEdgeStripView(
                 }
             }
             MotionEvent.ACTION_UP -> {
+                if (streaming) {
+                    streaming = false
+                    onStream?.invoke(MotionEvent.ACTION_UP, e.rawX, e.rawY)
+                    return true
+                }
                 if (!claimed) RunLog.i("按钮", "原生边缘带 UP 未成立 " + side +
                     " 起手=(" + (downX / d).toInt() + "," + (downY / d).toInt() +
                     ")dp 位移=(" + ((e.rawX - downX) / d).toInt() + "," +
@@ -96,8 +117,11 @@ class WebEdgeStripView(
                     }
                 }
             }
-            MotionEvent.ACTION_CANCEL ->
+            MotionEvent.ACTION_CANCEL -> {
+                if (streaming) { streaming = false
+                    onStream?.invoke(MotionEvent.ACTION_CANCEL, e.rawX, e.rawY) }
                 RunLog.i("按钮", "原生边缘带 CANCEL " + side + "（系统抢走这一串）")
+            }
         }
         return true
     }

@@ -75,6 +75,7 @@ var __teardown=function(why){
 // 把一条远端轨挂进播放链。增益和分析器是常驻的(电平桥读的就是这个分析器,
 // 换源不换表),源在环形缓冲和直连之间选。每次挂载一代号,旧代的异步回调
 // 迟到了自己作废,不会把新链顶掉。
+window.__miTeardownAudio=__teardown;
 window.__miMountRemote=function(track,st,why,forceDirect){
  try{
   if(!__liveTrack(track)){__audLog('mount skipped track='+(track?track.readyState:'none')+' why='+why);return false;}
@@ -409,6 +410,64 @@ __lvlLog('bridge installed interval=33ms');
     /** 通话收尾：下行增益和暂停旗子复位，下一通不许继承上一通的静音。 */
     const val RESET_DOWN_JS =
         "try{window.__miHoldDown=0;if(window.__miDownGain)window.__miDownGain.gain.value=1;}catch(e){}"
+
+    /**
+     * 键盘语音输入让麦（v40）：enabled=false 只是发静音、采集设备还占着，
+     * 输入法照样录不到。真让行 = sender.replaceTrack(null) + 轨 stop，
+     * 设备当场释放；键盘落下重新 getUserMedia 接回 sender。
+     * 接不回就明说 ok=0，僵尸判死/重拨兜底，不装没事。
+     */
+    fun micYieldJs(yieldMic: Boolean, hold: Boolean, muted: Boolean): String = """
+(function(){
+ try{
+  if($yieldMic){
+   if(window.__miMicYielded)return 'ok=1 already-yielded';
+   var pcs=(window.__miPcs||[]).slice();
+   if(window.__miPc&&pcs.indexOf(window.__miPc)<0)pcs.push(window.__miPc);
+   var senders=[];
+   pcs.forEach(function(pc){try{(pc.getSenders?pc.getSenders():[]).forEach(function(sn){
+     if(sn.track&&sn.track.kind==='audio')senders.push(sn);});}catch(e){}});
+   window.__miYieldSenders=senders;
+   senders.forEach(function(sn){try{sn.replaceTrack(null);}catch(e){}});
+   (window.__miMicTracks||[]).forEach(function(t){try{t.stop();}catch(e){}});
+   window.__miMicTracks=[];window.__miMicYielded=1;
+   return 'ok=1 yielded senders='+senders.length;
+  }
+  if(!window.__miMicYielded)return 'ok=1 not-yielded';
+  window.__miMicYielded=0;
+  return navigator.mediaDevices.getUserMedia({audio:true}).then(function(st){
+   var t=st.getAudioTracks()[0];
+   window.__miMicTracks=[t];window.__miMicStream=st;
+   t.enabled=!($hold||$muted);
+   var ps=(window.__miYieldSenders||[]).map(function(sn){
+     return sn.replaceTrack(t).catch(function(e){return 'err '+e;});});
+   if(window.__miEnsureMicAn)window.__miEnsureMicAn('keyboard-yield-resume');
+   return Promise.all(ps).then(function(r){return 'ok=1 resumed '+r.join(',');});
+  }).catch(function(e){return 'ok=0 resume-failed '+e;});
+ }catch(e){return 'ok=0 err '+e;}
+})()
+"""
+
+    /**
+     * 通话结束释放页面音频占用（v39 音量病根配套）：keeper 还挂着
+     * 远端流、AudioContext 还 running，就会留一路 started 的
+     * VOICE_COMMUNICATION AAudio 占着通信态。挂断/自终时拆下行链、
+     * keeper 停播清 srcObject、ctx suspend（不 close，下一通
+     * __miEnsureCtx 会 resume；预建 MEDIA 流的形状保留）。
+     * 官网自己的麦轨不替它停——那是官网通话状态机的事。
+     */
+    const val RELEASE_AUDIO_JS = """
+try{
+ if(window.__miTeardownAudio)window.__miTeardownAudio('call-end');
+ var keep=window.__miKeep;
+ if(keep){try{keep.pause();}catch(e){} try{keep.srcObject=null;}catch(e){}}
+ if(window.__miMicSrc){try{window.__miMicSrc.disconnect();}catch(e){}
+  window.__miMicSrc=null;window.__miMicAn=null;window.__miMicAnTrackId='';}
+ if(window.__miCtx&&window.__miCtx.state==='running'){
+  var sp=window.__miCtx.suspend();if(sp&&sp.catch)sp.catch(function(){});}
+ window.__miRoute='none';
+}catch(e){}
+"""
 
     /**
      * 挂断的单次尝试（回执和重试节奏归 WebCapsule）。探针证明「点中可见钮」

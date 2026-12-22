@@ -64,6 +64,7 @@ class WebCapsuleActivity : Activity() {
         val wv = WebView(this)
         web = wv
         WebCapsule.configure(wv)
+        WebDownload.install(this, wv)   // 登录页以前没装下载监听，点了没反应
         wv.webChromeClient = object : WebChromeClient() {
             override fun onShowFileChooser(view: WebView?,
                     cb: android.webkit.ValueCallback<Array<android.net.Uri>>?,

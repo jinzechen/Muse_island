@@ -60,8 +60,17 @@ class IslandEdgeGlowView(ctx: Context) : View(ctx), FrameClock.Ticker {
 
     /** 圈选时降幅不消失：振幅减半，基线不降，通话没断还看得见。 */
     var amplitudeScale = 1f
-    /** 后台光圈只响应助手说话（远端/TTS），用户说话不跳。 */
-    var assistantOnly = false
+    // 上游 v39 纠正：叫助手后对话中，用户说话也要响应、随用户语音
+    // 能量跳；平时没叫、让闭嘴时不响应。旧 assistantOnly 把麦一路
+    // 写死清零，真机只有助手说话才亮。改成对话门：通话/拨号意图/
+    // 长按页在场才认麦电平，门外麦电平一概不进光（后台光圈本身
+    // 也只在门内挂窗）。录音电平只在使用者亲手开了持续录音时才有。
+    private fun dialogueActive(): Boolean =
+        IslandState.inCallNow || IslandPhase.callIntent || AssistantSession.showing
+    private fun recLevel(inDialogue: Boolean): Float =
+        if (inDialogue && !ShellService.userPaused &&
+            !IslandPhase.micMuted && !IslandPhase.holdOn &&
+            System.currentTimeMillis() - Recorder.levelAt < 500) Recorder.level else 0f
 
     private val shaderPaint = Paint()
     private val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
@@ -91,14 +100,16 @@ class IslandEdgeGlowView(ctx: Context) : View(ctx), FrameClock.Ticker {
     } catch (e: Exception) { false }
 
     override fun onFrame(nowMs: Long, dtMs: Long): Boolean {
-        val micL = if (assistantOnly) 0f else AudioLevels.micShown()
-        val tts = if (assistantOnly && VoiceSession.speaking) 0.55f else 0f
-        val level = max(max(micL, AudioLevels.remoteShown()), tts)
+        val inDialogue = dialogueActive()
+        val rec = recLevel(inDialogue)
+        val micL = if (inDialogue) AudioLevels.micShown() else 0f
+        val tts = if (VoiceSession.speaking) 0.55f else 0f
+        val level = max(max(micL, AudioLevels.remoteShown()), max(rec, tts))
         // 相位主要被声音推着走；连着但安静时极慢漂（流光还在），没样本停住
-        if (AudioLevels.fresh()) phase += dtMs / 1000f * (0.05f + level * 0.9f) * amplitudeScale
+        if (AudioLevels.fresh() || rec > 0.01f) phase += dtMs / 1000f * (0.05f + level * 0.9f) * amplitudeScale
         invalidate()
         if (reducedMotion()) return false
-        return AudioLevels.fresh() || level > 0.004f
+        return AudioLevels.fresh() || level > 0.004f || rec > 0.01f
     }
 
     /** 装机量地基：窗和光的真 bounds、四个圆角真值，一行日志分清是哪层缩了。 */
@@ -135,10 +146,11 @@ class IslandEdgeGlowView(ctx: Context) : View(ctx), FrameClock.Ticker {
     )
 
     private fun signal(): Signal {
-        val fresh = AudioLevels.fresh()
-        val mic = if (assistantOnly) 0f else AudioLevels.micShown()
-        val remote = max(AudioLevels.remoteShown(),
-            if (assistantOnly && VoiceSession.speaking) 0.55f else 0f)
+        val fresh = AudioLevels.fresh() || System.currentTimeMillis() - Recorder.levelAt < 500
+        val inDialogue = dialogueActive()
+        val rec = recLevel(inDialogue)
+        val mic = if (inDialogue) max(AudioLevels.micShown(), rec) else 0f
+        val remote = max(AudioLevels.remoteShown(), if (VoiceSession.speaking) 0.55f else 0f)
         val level = (max(mic, remote) * amplitudeScale).coerceIn(0f, 1f)
         // 助手说话时暖白芯更亮、你说话时偏强调黄：明暗和温度分，不换色相
         val warmth = if (mic + remote <= 0.001f) 0.4f else remote / (mic + remote)

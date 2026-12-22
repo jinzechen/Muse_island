@@ -65,6 +65,12 @@ class WebCapsule private constructor(c: Context) {
 
     /** 网页态边缘手势/返回键报到会话。方向映射在 EdgeGestures 一张表里。 */
     @Volatile var onWebGesture: ((EdgeGestures.Action) -> Unit)? = null
+    /** 网页窗自己的 IME 内缩报到会话（会话窗让出焦点后 insets 可能只到网页窗）。 */
+    @Volatile var onWebImeInset: ((Int) -> Unit)? = null
+    // 上游 v39 键盘/复制：页面真状态（只记布尔，不记内容）。编辑框
+    // 聚焦时原生补 showSoftInput；选字/编辑中横滑判定让行。
+    @Volatile private var editableFocused = false
+    @Volatile private var selectionActive = false
 
     // 页面健康状态(08:46实证:03:49装机时官网回502,死页面躺5小时没人刷新,
     // 长按直接把灰错误页摊给用户)。不健康=不上屏+退避重载,恢复自动续通话。
@@ -152,6 +158,18 @@ class WebCapsule private constructor(c: Context) {
                     } else false
                 }
                 installEdgeGestures(wv)
+                // 网页窗自己的 IME insets：会话窗在网页态让出焦点后，
+                // 键盘高度可能只报到这扇窗。转交会话统一算下内缩。
+                wv.setOnApplyWindowInsetsListener { _, insets ->
+                    try {
+                        if (android.os.Build.VERSION.SDK_INT >= 30) {
+                            val ime = insets.getInsets(
+                                android.view.WindowInsets.Type.ime()).bottom
+                            if (borrowed) onWebImeInset?.invoke(ime)
+                        }
+                    } catch (ignored: Exception) {}
+                    insets
+                }
                 wv.addJavascriptInterface(PageBridge(), "IslandBridge")
                 WebDownload.install(ctx, wv, "IslandBridge")
                 wv.addJavascriptInterface(AvatarCapture.Bridge(ctx), "IslandAnim")
@@ -224,6 +242,7 @@ class WebCapsule private constructor(c: Context) {
                         Log.i(TAG, "page finished url=" + safeUrl(url) + " health=" + healthReason)
                         try { v.evaluateJavascript(DARK_JS, null) } catch (ignored: Exception) {}
                         pushAssistantName()
+                        try { v.evaluateJavascript(SELECTION_JS, null) } catch (ignored: Exception) {}
                         try { v.evaluateJavascript(JS_INSTALL, null) } catch (ignored: Exception) {} // 尽早装通话声道钩子
                         CookieManager.getInstance().flush()
                         if (!captureReloaded && !healthReason.startsWith("http") &&
@@ -306,56 +325,46 @@ class WebCapsule private constructor(c: Context) {
     }
 
     private var lastReleaseAt = 0L
-    /** 通话外放开声道（上游 v38）：不在通话、没拨号意图、系统没真
-     *  电话时，把通信模式/扬声器路由还给系统，不碰任何一路音量值。
-     *  不放的话在别的软件里按音量调的是通话音量、扬声器音量动不了。 */
-    private fun releaseAudioChannel() {
+    /**
+     * 音量声道一处管（上游 v39，真机 dumpsys audio 实证）：旧
+     * maintainAudioMode 通话分支每 5 秒 setSpeakerphoneOn(true)+
+     * setCommunicationDevice(speaker)，把 MODE_IN_COMMUNICATION
+     * 钉死——只放行音量键没用，系统按通信态强制走通话路，别的
+     * 软件里按音量调的还是通话音量。
+     * 改法：周期重申整段删掉。只做释放：模式被 Chromium 开麦顶成
+     * IN_COMMUNICATION 就切回 MODE_NORMAL + clearCommunicationDevice
+     * + speakerphone 关，通话内外同一规矩、只在模式不对时动手并记
+     * 日志。不碰任何一路音量值，不改系统设置。真电话（MODE_IN_CALL
+     * / telecom isInCall）绝不碰。
+     */
+    private fun releaseAudioChannel(why: String) {
         val now = System.currentTimeMillis()
-        if (now - lastReleaseAt < 2000) return
-        lastReleaseAt = now
+        if (now - lastReleaseAt < 1500) return
         try {
             val tm = ctx.getSystemService(Context.TELECOM_SERVICE) as? android.telecom.TelecomManager
             if (tm?.isInCall == true) return
             val am = ctx.getSystemService(Context.AUDIO_SERVICE) as android.media.AudioManager
-            if (am.mode != android.media.AudioManager.MODE_IN_COMMUNICATION) return
+            if (am.mode == android.media.AudioManager.MODE_IN_CALL) return
+            val commDev = if (android.os.Build.VERSION.SDK_INT >= 31)
+                am.communicationDevice else null
+            if (am.mode == android.media.AudioManager.MODE_NORMAL && commDev == null) return
+            lastReleaseAt = now
             if (android.os.Build.VERSION.SDK_INT >= 31) {
                 try { am.clearCommunicationDevice() } catch (ignored: Exception) {}
             }
-            @Suppress("DEPRECATION") am.isSpeakerphoneOn = false
+            @Suppress("DEPRECATION") try { am.isSpeakerphoneOn = false } catch (ignored: Exception) {}
             am.mode = android.media.AudioManager.MODE_NORMAL
-            RunLog.i("通话", "通话外已放开通信声道，音量键归系统媒体路")
+            RunLog.i("通话", "放开通信声道(" + why + ") mode→媒体，音量键归系统媒体/扬声器路" +
+                " 通话=" + IslandState.inCallNow + " 意图=" + IslandPhase.callIntent)
         } catch (e: Exception) { Log.w(TAG, "release audio", e) }
     }
 
     private fun maintainAudioMode() {
-        if (!IslandState.inCallNow) {
-            if (!IslandPhase.callIntent) releaseAudioChannel()
-            return
-        }
-        val now = System.currentTimeMillis()
-        try {
-            val am = ctx.getSystemService(Context.AUDIO_SERVICE) as android.media.AudioManager
-            val mode = am.mode
-            if (mode != lastModeSeen) {
-                if (lastModeSeen != -1)
-                    RunLog.i("通话", "音频模式变了：" + modeName(lastModeSeen) + "→" + modeName(mode) +
-                        " | 通话第" + (if (inCallSince > 0) (now - inCallSince) / 1000 else 0) + "秒")
-                lastModeSeen = mode
-            }
-            if (mode == android.media.AudioManager.MODE_IN_COMMUNICATION && now - lastRouteAt >= 5000) {
-                lastRouteAt = now
-                @Suppress("DEPRECATION") am.isSpeakerphoneOn = true
-                if (android.os.Build.VERSION.SDK_INT >= 31) {
-                    val dev = am.availableCommunicationDevices.firstOrNull {
-                        it.type == android.media.AudioDeviceInfo.TYPE_BUILTIN_SPEAKER }
-                    if (dev != null && am.communicationDevice?.id != dev.id)
-                        am.setCommunicationDevice(dev)
-                }
-            }
-            // 不再切音频模式：模式归系统，音量键与系统同步
-        } catch (e: Exception) { Log.w(TAG, "audio mode", e) }
+        // 不再周期 setSpeakerphoneOn/setCommunicationDevice 重申通信态。
+        // 轮询每轮只查模式：被顶成通信态就放回媒体路（通话中也一样，
+        // 下行是预建 MEDIA 流，不靠通信模式出声）。
+        releaseAudioChannel(if (IslandState.inCallNow) "通话中保媒体路" else "通话外释放")
     }
-
 
     /** 页面死了(5xx/网络错/错误页文本/长空):先撤下屏(用户永远看不到灰错误页),
      *  再按退避自动重载。通话中不撤不重载,免得掐断WebRTC。 */
@@ -829,10 +838,20 @@ class WebCapsule private constructor(c: Context) {
         val h = (real.y - webBottomInsetPx - top).coerceAtLeast((160 * dm.density).toInt())
         RunLog.i("布局", "网页几何 真屏=" + real.x + "x" + real.y + " dm=" + dm.widthPixels +
             "x" + dm.heightPixels + " top=" + top + " h=" + h + " 下沿距底=" + webBottomInsetPx)
+        // 上游 v39 键盘病根：这扇窗以前只有 LAYOUT_IN_SCREEN，没写
+        // softInputMode（悬浮窗默认 adjustPan，键盘一来系统平移整窗）、
+        // 也没 NOT_TOUCH_MODAL；更要命的是会话窗层级在它上面且可
+        // 聚焦，IME 目标一直是会话窗，点网页输入框键盘不弹、长按
+        // 选字的浮动复制条也挂不上。会话侧网页态让出焦点
+        // （AssistantSession.setSessionFocusable），这里把模式写死：
+        // ADJUST_NOTHING 不平移不缩放，避让靠 insets 手工内缩。
         val p = WindowManager.LayoutParams(real.x, h,
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
-            WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+            WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,
             PixelFormat.TRANSLUCENT)
+        p.softInputMode = WindowManager.LayoutParams.SOFT_INPUT_ADJUST_NOTHING or
+            WindowManager.LayoutParams.SOFT_INPUT_STATE_UNSPECIFIED
         p.gravity = Gravity.TOP or Gravity.START
         p.x = 0; p.y = top; p.alpha = 1f
         cardW = real.x; cardH = h
@@ -873,6 +892,7 @@ class WebCapsule private constructor(c: Context) {
         // 判定前触摸原样归网页，点按和纵向滚动不受影响。
         var downX = 0f; var downY = 0f; var downAt = 0L
         var state = 0   // 0=待判 1=已接管 2=已放行整串
+        var longHeld = false   // 按住过长按线=选字起手，整串放行
         var sendingCancel = false
         wv.setOnTouchListener { _, e ->
             if (!borrowed || sendingCancel) return@setOnTouchListener false
@@ -896,6 +916,11 @@ class WebCapsule private constructor(c: Context) {
                 return true
             }
             fun judgeAll(dx: Float, dy: Float): String? {
+                // 上游 v39 复制病根之二：选字拖手柄/编辑框里横拖光标
+                // 都是横移 48dp+，以前全被全屏横滑判成退出、给网页补
+                // CANCEL，选区当场没了。页面报了选字/编辑中就让行，
+                // 退出还有边缘带、坞、返回键三条路。
+                if (selectionActive || editableFocused) return null
                 val ax = kotlin.math.abs(dx); val ay = kotlin.math.abs(dy)
                 val sx = downX / d; val sy = downY / d
                 // 边缘带快认：离左右边 72dp 内，朝里 16dp 成立
@@ -913,6 +938,7 @@ class WebCapsule private constructor(c: Context) {
             when (e.actionMasked) {
                 android.view.MotionEvent.ACTION_DOWN -> {
                     downX = e.rawX; downY = e.rawY; downAt = e.eventTime; state = 0
+                    longHeld = false
                     SendQueue.onWebTouched()
                     RunLog.i("按钮", "网页触摸 DOWN (" + xDp.toInt() + "," + yDp.toInt() +
                         ")dp 屏宽=" + widthDp.toInt() + "dp")
@@ -920,6 +946,14 @@ class WebCapsule private constructor(c: Context) {
                 }
                 android.view.MotionEvent.ACTION_POINTER_DOWN -> { state = 2; false }
                 android.view.MotionEvent.ACTION_MOVE -> {
+                    // 长按选字起手：按住 >450ms 还没挪出 12dp，这串是
+                    // 选字不是滑退，之后拖多远都不许判退出
+                    if (state == 0 && !longHeld && e.eventTime - downAt > 450 &&
+                        kotlin.math.abs(e.rawX - downX) / d < 12f &&
+                        kotlin.math.abs(e.rawY - downY) / d < 12f) {
+                        longHeld = true; state = 2
+                        RunLog.i("按钮", "网页长按选字起手，滑退判定让行")
+                    }
                     if (state != 0) state == 1
                     else {
                         val dx = (e.rawX - downX) / d; val dy = (e.rawY - downY) / d
@@ -929,6 +963,14 @@ class WebCapsule private constructor(c: Context) {
                 }
                 android.view.MotionEvent.ACTION_UP -> {
                     val dx = (e.rawX - downX) / d; val dy = (e.rawY - downY) / d
+                    // 点按落点：先把触摸焦点真给 WebView；页面已报编辑
+                    // 框聚焦就补一记 showSoftInput（官方键盘可见性文档：
+                    // 窗已聚焦+View requestFocus 后显式调）
+                    if (state == 0 && kotlin.math.abs(dx) < 12f &&
+                        kotlin.math.abs(dy) < 12f && e.eventTime - downAt < 500) {
+                        try { wv.requestFocus() } catch (ignored: Exception) {}
+                        if (editableFocused) showKeyboard(wv, "点按编辑框")
+                    }
                     if (state == 0) {
                         val why = judgeAll(dx, dy)
                         if (why != null) claim(why + "·抬手补判", dx, dy)
@@ -966,6 +1008,15 @@ class WebCapsule private constructor(c: Context) {
         return try {
             layoutCard()
             try { wv.onResume(); wv.resumeTimers(); wv.requestFocus() } catch (ignored: Exception) {}
+            // 窗焦点转移是异步的，晚一拍再 requestFocus 一次并装选字探针
+            main.postDelayed({
+                if (borrowed) try {
+                    wv.requestFocus()
+                    wv.evaluateJavascript(SELECTION_JS, null)
+                    RunLog.i("网页", "网页窗焦点 窗=" + wv.hasWindowFocus() +
+                        " View=" + wv.isFocused)
+                } catch (ignored: Exception) {}
+            }, 180)
             borrowed = true
             try { wv.evaluateJavascript("window.__miCardVis=1", null) } catch (ignored: Exception) {}
             // 滚底等像素确认出帧后再滚(revealWeb 的 finish 里调
@@ -1010,6 +1061,7 @@ class WebCapsule private constructor(c: Context) {
                 View.VISIBLE else View.INVISIBLE
             try { wv.onResume(); wv.resumeTimers() } catch (ignored: Exception) {}
             wm.updateViewLayout(wv, p); borrowed = false
+            editableFocused = false; selectionActive = false
             try { wv.evaluateJavascript("window.__miCardVis=0", null) } catch (ignored: Exception) {}
             Log.i(TAG, "webview back offscreen, island untouched")
         } catch (e: Exception) { Log.w(TAG, "hide card failed", e) }
@@ -1031,6 +1083,41 @@ class WebCapsule private constructor(c: Context) {
     /** 原生页在前:确保 WebView 屏外+INVISIBLE,但绝不 onPause,通话照常。 */
     /** 边缘带点按转发：raw 坐标换算到网页窗内（顶沿公式同 layoutCard），
      *  合成 DOWN+UP 派给 WebView，图标在带里也能按；滑退成立时不走这条。 */
+    /** 编辑框真聚焦时把键盘叫出来。只在网页露出时调，不抢别的 App。 */
+    private fun showKeyboard(wv: WebView, why: String) {
+        main.postDelayed({
+            if (!borrowed || !editableFocused) return@postDelayed
+            try {
+                wv.requestFocus()
+                val imm = ctx.getSystemService(Context.INPUT_METHOD_SERVICE)
+                    as android.view.inputmethod.InputMethodManager
+                val ok = imm.showSoftInput(wv,
+                    android.view.inputmethod.InputMethodManager.SHOW_IMPLICIT)
+                RunLog.i("网页", "叫键盘 " + why + " showSoftInput=" + ok +
+                    " 窗焦点=" + wv.hasWindowFocus() + " View焦点=" + wv.isFocused)
+            } catch (e: Exception) { RunLog.w("网页", "叫键盘失败:" + e.message) }
+        }, 120)
+    }
+
+    /** 边缘带长按选字的整串转发（坐标换算同 tapAt）。 */
+    fun tapStream(action: Int, rawX: Float, rawY: Float) {
+        main.post {
+            val wv = web ?: return@post
+            if (!borrowed) return@post
+            val dm = ctx.resources.displayMetrics
+            val islandH = IslandGate.islandHeightPx
+            val top = maxOf(if (islandH > 0) islandH else (88 * dm.density).toInt(),
+                (80 * dm.density).toInt()) + (4 * dm.density).toInt()
+            val y = rawY - top
+            if (y < 0) return@post
+            val now = android.os.SystemClock.uptimeMillis()
+            try {
+                val ev = android.view.MotionEvent.obtain(now, now, action, rawX, y, 0)
+                wv.dispatchTouchEvent(ev); ev.recycle()
+            } catch (ignored: Exception) {}
+        }
+    }
+
     fun tapAt(rawX: Float, rawY: Float) {
         main.post {
             val wv = web ?: return@post
@@ -1535,6 +1622,19 @@ class WebCapsule private constructor(c: Context) {
      * 目标值显式传进来，不现读 IslandPhase——连点两下时旧回调迟到，
      * 读到的已经是新状态，会把对错记到别人头上。结果只认 ok=1。
      */
+    /** 键盘起落让麦：只在真通话时动页面麦轨，没通话什么都不做。 */
+    fun micYieldForKeyboard(keyboardUp: Boolean) {
+        if (!IslandState.inCallNow && !callActive()) return
+        main.post {
+            val wv = web ?: return@post
+            wv.evaluateJavascript(
+                CallJs.micYieldJs(keyboardUp, IslandPhase.holdOn, IslandPhase.micMuted)) { v ->
+                RunLog.i("键盘", "通话麦" + (if (keyboardUp) "让给输入法" else "接回") +
+                    " 结果 " + jsString(v).take(200))
+            }
+        }
+    }
+
     fun applyCallControl(hold: Boolean, muted: Boolean, cb: (String) -> Unit) {
         main.post {
             val wv = web
@@ -1591,6 +1691,9 @@ class WebCapsule private constructor(c: Context) {
                 IslandPhase.holdOn = false; IslandPhase.micMuted = false
                 try { web?.evaluateJavascript(CallJs.RESET_DOWN_JS, null) }
                 catch (ignored: Exception) {}
+                try { web?.evaluateJavascript(CallJs.RELEASE_AUDIO_JS, null) }
+                catch (ignored: Exception) {}
+                releaseAudioChannel("挂断收尾")
                 if (wasActive) {
                     lateHangUntil = t0 + 25000
                     web?.evaluateJavascript(CallJs.hangupJs(1)) { v ->
@@ -1616,6 +1719,9 @@ class WebCapsule private constructor(c: Context) {
                     IslandPhase.holdOn = false; IslandPhase.micMuted = false
                     try { web?.evaluateJavascript(CallJs.RESET_DOWN_JS, null) }
                     catch (ignored: Exception) {}
+                    try { web?.evaluateJavascript(CallJs.RELEASE_AUDIO_JS, null) }
+                    catch (ignored: Exception) {}
+                    releaseAudioChannel("挂断收尾")
                     RunLog.i("通话", "挂断回执到了：轮询确认通话真结束了，距点挂断 " + el +
                         "ms，共试 " + attempt + " 次")
                     schedulePostHangupCheck()
@@ -1759,6 +1865,9 @@ class WebCapsule private constructor(c: Context) {
                                 IslandPhase.holdOn = false; IslandPhase.micMuted = false
                                 try { wv.evaluateJavascript(CallJs.RESET_DOWN_JS, null) }
                                 catch (ignored: Exception) {}   // 下行增益复位，下一通不继承静音
+                                try { wv.evaluateJavascript(CallJs.RELEASE_AUDIO_JS, null) }
+                                catch (ignored: Exception) {}   // 拆 keeper/挂起 ctx，不占通信态
+                                releaseAudioChannel("通话自终")
                                 try {
                                     val gi = android.content.Intent(ctx, ShellService::class.java)
                                         .setAction(ShellService.ACTION_START)
@@ -1987,7 +2096,16 @@ class WebCapsule private constructor(c: Context) {
     inner class PageBridge {
         @android.webkit.JavascriptInterface
         fun saveDownload(name: String, mime: String, b64: String) =
-            WebDownload.saveBase64(ctx, name, b64)
+            WebDownload.saveBase64(ctx, name, mime, b64)
+        /** 页面编辑框聚焦/失焦（只布尔）。聚焦且网页露出就叫键盘。 */
+        @android.webkit.JavascriptInterface
+        fun editableFocused(on: Boolean) {
+            editableFocused = on
+            if (on) web?.let { showKeyboard(it, "页面编辑框聚焦") }
+        }
+        /** 页面选区有无（只布尔，不记内容）。选字中滑退判定让行。 */
+        @android.webkit.JavascriptInterface
+        fun selectionActive(on: Boolean) { selectionActive = on }
         @android.webkit.JavascriptInterface
         fun pageChanged() {
             if (IslandState.inCallNow || pollInFlight) return // 通话已900ms定频,推送只添乱
@@ -2070,6 +2188,27 @@ class WebCapsule private constructor(c: Context) {
             "e.click();return 'clicked:'+lab.slice(0,40);}}" +
             "return dis?('disabled:'+dis):'notfound';}catch(err){return 'err:'+err;}})()"
         const val HOME = AppConfig.DEFAULT_WEB_HOME   // 实际地址走 AppConfig.webHomeUrl
+        // 选字/编辑状态探针：只报布尔不报内容。HIG edit-menus：优先
+        // 系统编辑菜单、长按唤出、非编辑文字也要能选能复制——咱们不
+        // 自制复制菜单，只把系统菜单的路（焦点+手势让行）修通。
+        const val SELECTION_JS = """
+try{if(!window.__miSelHook){window.__miSelHook=1;
+var __miEd=function(e){return !!(e&&(e.tagName==='INPUT'||e.tagName==='TEXTAREA'||e.isContentEditable));};
+document.addEventListener('focusin',function(e){
+ try{if(window.IslandBridge&&window.IslandBridge.editableFocused)
+  window.IslandBridge.editableFocused(__miEd(e.target));}catch(_){}},true);
+document.addEventListener('focusout',function(e){
+ try{if(window.IslandBridge&&window.IslandBridge.editableFocused)
+  window.IslandBridge.editableFocused(false);}catch(_){}},true);
+var __miSelT=0;
+document.addEventListener('selectionchange',function(){
+ var now=Date.now();if(now-__miSelT<120)return;__miSelT=now;
+ try{var s=window.getSelection();
+  if(window.IslandBridge&&window.IslandBridge.selectionActive)
+   window.IslandBridge.selectionActive(!!(s&&!s.isCollapsed&&String(s).length>0));
+ }catch(_){}});
+}}catch(e){}
+"""
         private var instance: WebCapsule? = null
 
         @JvmStatic @Synchronized fun get(c: Context): WebCapsule {
@@ -2078,6 +2217,11 @@ class WebCapsule private constructor(c: Context) {
         }
 
         @JvmStatic fun configure(w: WebView): WebSettings {
+            // 上游 v39：键盘/复制的 View 层地基。以前没显式开，悬浮窗
+            // 里 WebView 拿不到触摸焦点，长按选字和点输入框都半死。
+            w.isFocusable = true
+            w.isFocusableInTouchMode = true
+            w.isLongClickable = true
             val s = w.settings
             s.javaScriptEnabled = true
             s.domStorageEnabled = true

@@ -88,6 +88,97 @@ class AssistantSession(ctx: Context) : VoiceInteractionSession(ctx) {
     private fun dp(v: Int): Int = (v * context.resources.displayMetrics.density).toInt()
 
     private var lastWebInsetPx = -1
+    // 上游 v40 键盘干涉：三路 IME 高度汇总（会话 insets/网页 insets/
+    // 无障碍窗口表真高）。网页态会话窗让出焦点后会话 insets 不再报
+    // 键盘，只认一路就会把坞和能量条留在键盘底下压着。
+    private var imeSessionPx = 0
+    private var imeWebPx = 0
+    private var lastImeKey = ""
+    private var keyboardUpNow = false
+
+    /**
+     * 键盘避让一处算（上游 v39+v40）。ime=三路取大。
+     * 键盘起来（网页态）：坞和能量条整条让开（隐身，键盘落下回来）、
+     * 左右边缘带抬到键盘上沿（带只守键盘上方中段）、网页下内缩只
+     * 让键盘（ime+6dp）、底带只留上带。键盘落下：全部恢复原公式，
+     * 一像素不差。面板态键盘照旧喂 panel/dock 内缩，不藏坞。
+     * 键盘起落同时让麦：持续录音在 ShellService、通话麦在这里转交。
+     */
+    private fun applyImeLayout(why: String) {
+        val ctx = context
+        val ime = maxOf(imeSessionPx, imeWebPx, ImeWatch.heightPx)
+        val nav = 0
+        val p = panel; val d = dock
+        val rootH = outer?.height ?: 0
+        p?.applyInsets(rootH, ime, nav)
+        d?.applyInsets(ime, nav)
+        val up = ime > dp(80)
+        val web = Surface.current == SurfaceState.WEB
+        if (up != keyboardUpNow) {
+            keyboardUpNow = up
+            RunLog.i("键盘", "键盘" + (if (up) "起来" else "落下") + " ime=" + ime +
+                "px 三路(会话=" + imeSessionPx + " 网页=" + imeWebPx +
+                " 窗口表=" + ImeWatch.heightPx + ") " + why)
+            WebCapsule.get(ctx).micYieldForKeyboard(up)
+        }
+        if (web && up) {
+            dock?.visibility = View.INVISIBLE
+            webEnergy?.visibility = View.INVISIBLE
+            for (e in listOf(webEdgeLeft, webEdgeRight)) e?.let {
+                val lp = it.layoutParams as FrameLayout.LayoutParams
+                lp.bottomMargin = ime; it.layoutParams = lp
+            }
+            val webInset = ime + dp(6)
+            WebCapsule.get(ctx).setWebBottomInset(webInset)
+            // 底带只留上带：下沿收到键盘上沿上方，键盘区不画底
+            updateBackdropBand(rootH, webInset)
+        } else {
+            if (web) {
+                dock?.visibility = View.VISIBLE
+                webEnergy?.visibility = View.VISIBLE
+            }
+            for (e in listOf(webEdgeLeft, webEdgeRight)) e?.let {
+                val lp = it.layoutParams as FrameLayout.LayoutParams
+                if (lp.bottomMargin != dp(240)) { lp.bottomMargin = dp(240); it.layoutParams = lp }
+            }
+            webEnergy?.layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT, dp(PanelMetrics.WEB_ENERGY_H_DP)).apply {
+                gravity = android.view.Gravity.BOTTOM
+                leftMargin = dp(20); rightMargin = dp(20)
+                bottomMargin = PanelMetrics.bottomBase(ctx, ime, nav) +
+                    dp(PanelMetrics.DOCK_BOTTOM_DP + PanelMetrics.DOCK_H_DP + 6)
+            }
+            val webInset = PanelMetrics.bottomBase(ctx, ime, nav) +
+                dp(PanelMetrics.DOCK_BOTTOM_DP + PanelMetrics.DOCK_H_DP + 6 +
+                    PanelMetrics.WEB_ENERGY_H_DP + 6)
+            WebCapsule.get(ctx).setWebBottomInset(webInset)
+            updateBackdropBand(rootH, webInset)
+        }
+        val key = "$ime/$rootH/$web/$up"
+        if (key != lastImeKey) {
+            lastImeKey = key
+            RunLog.i("布局", "ime汇总=" + ime + "px 屏高=" + rootH + " 网页态=" + web +
+                " 键盘=" + up + " " + why)
+        }
+    }
+
+    /**
+     * 焦点交接（上游 v39 键盘/复制病根）：会话窗层级在网页窗上面且
+     * 可聚焦，IME 目标和长按选字的浮动菜单都挂在会话窗上，网页
+     * 输入框点不活、复制条弹不出。进网页态会话窗 FLAG_NOT_FOCUSABLE
+     * 把焦点让给网页窗（触摸区照旧只有坞+边缘带，返回键由网页那边
+     * 报）；回面板/藏窗把焦点拿回来，面板输入框照常。
+     */
+    private fun setSessionFocusable(focusable: Boolean, why: String) {
+        try {
+            val w = window?.window ?: return
+            if (focusable) w.setFlags(0, WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE)
+            else w.setFlags(WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE)
+            RunLog.i("网页", "会话窗焦点" + (if (focusable) "拿回" else "让给网页窗") +
+                "（" + why + "）")
+        } catch (e: Exception) { RunLog.w("网页", "会话窗焦点切换失败：" + e.message) }
+    }
 
     /**
      * 底两带几何：上沿公式与 WebCapsule.layoutCard 同源
@@ -231,10 +322,15 @@ class AssistantSession(ctx: Context) : VoiceInteractionSession(ctx) {
         val onEdgeTap: (Float, Float) -> Unit = { x, y ->
             if (Surface.current == SurfaceState.WEB) WebCapsule.get(ctx).tapAt(x, y)
         }
-        val el = WebEdgeStripView(ctx, EdgeGestures.Swipe.LEFT_IN, onEdgeClaim, onEdgeTap)
-            .apply { visibility = View.INVISIBLE }
-        val er = WebEdgeStripView(ctx, EdgeGestures.Swipe.RIGHT_IN, onEdgeClaim, onEdgeTap)
-            .apply { visibility = View.INVISIBLE }
+        // 带里长按选字整串转发（上游 v39）：贴边文字也能长按复制
+        val onEdgeStream: (Int, Float, Float) -> Unit = { action, x, y ->
+            if (Surface.current == SurfaceState.WEB)
+                WebCapsule.get(ctx).tapStream(action, x, y)
+        }
+        val el = WebEdgeStripView(ctx, EdgeGestures.Swipe.LEFT_IN, onEdgeClaim,
+            onEdgeTap, onEdgeStream).apply { visibility = View.INVISIBLE }
+        val er = WebEdgeStripView(ctx, EdgeGestures.Swipe.RIGHT_IN, onEdgeClaim,
+            onEdgeTap, onEdgeStream).apply { visibility = View.INVISIBLE }
         webEdgeLeft = el; webEdgeRight = er
         root.addView(el, FrameLayout.LayoutParams(stripW, -1).apply {
             gravity = android.view.Gravity.START
@@ -296,40 +392,21 @@ class AssistantSession(ctx: Context) : VoiceInteractionSession(ctx) {
         installFocusWatch(root)
         p.applyInsets(0, 0, 0); d.applyInsets(0, 0)
         p.avatar.setClip(AvatarClip.IDLE)
-        var lastInsetsKey = ""
         root.setOnApplyWindowInsetsListener { v, insets ->
-            var ime = 0; var nav = 0
             try {
                 if (Build.VERSION.SDK_INT >= 30) {
-                    ime = insets.getInsets(android.view.WindowInsets.Type.ime()).bottom
-                    nav = insets.getInsets(android.view.WindowInsets.Type.navigationBars()).bottom
-                } else @Suppress("DEPRECATION") { nav = insets.systemWindowInsetBottom }
+                    imeSessionPx = insets.getInsets(
+                        android.view.WindowInsets.Type.ime()).bottom
+                }
             } catch (ignored: Exception) {}
-            p.applyInsets(v.height, ime, nav)
-            d.applyInsets(ime, nav)
-            webEnergy?.layoutParams = FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.MATCH_PARENT, dp(PanelMetrics.WEB_ENERGY_H_DP)).apply {
-                gravity = android.view.Gravity.BOTTOM
-                leftMargin = dp(20); rightMargin = dp(20)
-                bottomMargin = PanelMetrics.bottomBase(ctx, ime, nav) +
-                    dp(PanelMetrics.DOCK_BOTTOM_DP + PanelMetrics.DOCK_H_DP + 6)
-            }
-            // 网页卡内缩到坞上方，键盘起来跟着同一对 insets 走
-            val webInset = PanelMetrics.bottomBase(ctx, ime, nav) +
-                dp(PanelMetrics.DOCK_BOTTOM_DP + PanelMetrics.DOCK_H_DP + 6 + PanelMetrics.WEB_ENERGY_H_DP + 6)
-            WebCapsule.get(ctx).setWebBottomInset(webInset)
-            updateBackdropBand(v.height, webInset)
-            val ikey = "$ime/$nav/" + v.height
-            if (ikey != lastInsetsKey) {
-                lastInsetsKey = ikey
-                RunLog.i("布局", "insets 实数 nav=" + nav + "px ime=" + ime + "px 屏高=" +
-                    v.height + " bottomBase=" + PanelMetrics.bottomBase(ctx, ime, nav) +
-                    " 坞底距=" + (PanelMetrics.bottomBase(ctx, ime, nav) + dp(PanelMetrics.DOCK_BOTTOM_DP)) +
-                    " 网页下内缩=" + (PanelMetrics.bottomBase(ctx, ime, nav) +
-                    dp(PanelMetrics.DOCK_BOTTOM_DP + PanelMetrics.DOCK_H_DP + 6 + PanelMetrics.WEB_ENERGY_H_DP + 6)))
-            }
+            applyImeLayout("会话insets")
             insets
         }
+        // 网页窗 insets + 无障碍窗口表 IME 真高，两路都喂同一处汇总
+        WebCapsule.get(ctx).onWebImeInset = { px ->
+            h.post { imeWebPx = px; applyImeLayout("网页insets") }
+        }
+        ImeWatch.listeners.add { h.post { applyImeLayout("窗口表") } }
         SendQueue.listener = { bubbles -> renderQueue(bubbles) }
         renderQueue(SendQueue.bubbles())
         return root
@@ -460,7 +537,10 @@ class AssistantSession(ctx: Context) : VoiceInteractionSession(ctx) {
         override fun exit(state: SurfaceState, to: SurfaceState, why: String) {
             when (state) {
                 SurfaceState.PANEL -> hideKeyboard()
-                SurfaceState.WEB -> WebCapsule.get(context).hideForNative()
+                SurfaceState.WEB -> {
+                    hideKeyboard()   // 先收键盘再退网页，不把键盘留在面板上
+                    WebCapsule.get(context).hideForNative()
+                }
                 SurfaceState.CROP -> {
                     // 控制器退出时会回调 restorePageChromeAfterCrop。这次是
                     // 状态机在拆它、目标状态马上自己摆界面，回调别再触发转移
@@ -482,6 +562,7 @@ class AssistantSession(ctx: Context) : VoiceInteractionSession(ctx) {
                 }
                 SurfaceState.PANEL -> {
                     if (!selfShowing) false else {
+                        setSessionFocusable(true, "回长按页")
                         WebCapsule.get(context).hideForNative()
                         glow?.amplitudeScale = 1f
                         panel?.visibility = View.VISIBLE
@@ -514,6 +595,7 @@ class AssistantSession(ctx: Context) : VoiceInteractionSession(ctx) {
                         webEdgeBottom?.visibility = View.INVISIBLE // 下带压底部导航，撤掉
                         IslandGate.setPagePresent(true, "网页态岛留常态:" + why)
                         IslandGate.setTempHidden(false, "网页态:" + why)
+                        setSessionFocusable(false, "进网页态")
                         val wc = WebCapsule.get(context)
                         wc.revealWeb("进网页态:" + why) { r ->
                             if (!r.ok) RunLog.w("网页", "网页态露出没成功(" + r.stage +
@@ -1067,6 +1149,8 @@ class AssistantSession(ctx: Context) : VoiceInteractionSession(ctx) {
 
     override fun onHide() {
         showing = false; selfShowing = false
+        setSessionFocusable(true, "会话藏窗")
+        imeWebPx = 0; keyboardUpNow = false
         // 系统自己藏的（不是状态机让我藏的）：面板/网页/圈选都落岛上，
         // 状态机拆干净当前状态。日志和选择器本来就是我让开的，状态留着，
         // 它们关的时候会带恢复标志把我叫回来

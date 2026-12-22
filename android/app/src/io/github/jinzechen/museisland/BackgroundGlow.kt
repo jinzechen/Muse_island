@@ -16,8 +16,9 @@ import android.view.WindowManager
  * （电平来自通话 AudioLevels 远端 + TTS speaking，真声音驱动，不装活）。
  *
  * 响应规矩：叫了/对话中才响应——通话中、拨号意图中、或助手正在
- * 说话（TTS）时才亮；平时用户自己说话、没叫助手时不亮，后台光圈
- * 只响应助手那一路（assistantOnly，用户麦电平不进光圈）。
+ * 说话（TTS）时才亮；对话中用户说话和助手说话两路都跳（上游 v39
+ * 纠正旧 assistantOnly 把麦电平清零、只有助手说话才亮）；平时没叫、
+ * 让闭嘴时不响应。
  * 全屏穿透窗：不吃触摸、不抢焦点，前台软件照常操作；长按页开着时
  * 页内已有光圈，这里不重复；横屏隐身（跟岛同一规矩，不挡视频）。
  * 苹果 HIG feedback.md：状态反馈被动呈现、不打断当前任务；
@@ -58,7 +59,8 @@ class BackgroundGlow(private val svc: AccessibilityService) {
         if (shown) return
         try {
             val wm = svc.getSystemService(Context.WINDOW_SERVICE) as WindowManager
-            val v = IslandEdgeGlowView(svc).apply { assistantOnly = true }
+            // 对话门在 EdgeGlowView 里：通话中用户+助手两路都跳，门外不挂窗
+            val v = IslandEdgeGlowView(svc)
             val p = WindowManager.LayoutParams(
                 WindowManager.LayoutParams.MATCH_PARENT,
                 WindowManager.LayoutParams.MATCH_PARENT,
@@ -76,7 +78,7 @@ class BackgroundGlow(private val svc: AccessibilityService) {
                     WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
             wm.addView(v, p)
             view = v; shown = true
-            RunLog.i("光圈", "后台能量光圈亮起（对话中，随助手声音跳）")
+            RunLog.i("光圈", "后台能量光圈亮起（对话中，随声音跳）")
         } catch (e: Exception) {
             RunLog.w("光圈", "后台光圈挂不上：" + e.message)
         }

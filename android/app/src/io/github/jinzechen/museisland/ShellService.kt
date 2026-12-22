@@ -85,6 +85,18 @@ class ShellService : Service() {
                 Log.i(TAG, "听到你说话了")
             }
         })
+        // 键盘起来就让麦（上游 v40）：输入法语音输入和持续录音抢同一
+        // 支麦，键盘里语音输入不了。键盘落下再恢复——但持续录音默认
+        // 关，只有使用者亲手开过（recordingEnabled）才续上，暂停/通话
+        // 的闸同样不破，绝不借键盘落下偷偷开录音。
+        ImeWatch.listeners.add { h ->
+            val up = h > 80 * resources.displayMetrics.density
+            if (up) { recorder?.stop(); RunLog.i("键盘", "键盘起来，持续录音让麦") }
+            else if (!userPaused && AppConfig.recordingEnabled(this) &&
+                hasRecordPermission() && !IslandState.inCallNow) {
+                recorder?.start(); RunLog.i("键盘", "键盘落下，持续录音恢复")
+            }
+        }
         publish()
     }
 

@@ -60,6 +60,18 @@ class IslandAccessibilityService : AccessibilityService() {
     override fun onAccessibilityEvent(e: AccessibilityEvent?) {
         if (e == null || e.packageName == null) return
         val t = e.eventType
+        if (t == AccessibilityEvent.TYPE_WINDOWS_CHANGED) {
+            // 键盘起落只在这类事件里露面；读窗口表认 IME 高度（ImeWatch）
+            try {
+                val dm = resources.displayMetrics
+                val realH = try {
+                    getSystemService(android.view.WindowManager::class.java)
+                        ?.maximumWindowMetrics?.bounds?.height() ?: dm.heightPixels
+                } catch (ignored: Exception) { dm.heightPixels }
+                ImeWatch.update(windows ?: emptyList(), realH)
+            } catch (ignored: Exception) {}
+            return
+        }
         if (t != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED &&
                 t != AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED) return
         val pkg = e.packageName.toString()

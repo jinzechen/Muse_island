@@ -145,8 +145,16 @@ class Recorder(ctx: Context, private val listener: WakeListener?) {
                         it.clientAudioSessionId != rec.audioSessionId
                     } == true
                 } catch (ignored: Exception) { false }
-                if (otherRecording) {
-                    Log.i(TAG, "yield mic to other app, releasing")
+                // 被系统并发策略静音 = 别人（输入法语音等）优先级更高，
+                // 继续持着只会录静音还挡路，当场释放（上游 v40）
+                val silenced = try {
+                    android.os.Build.VERSION.SDK_INT >= 29 &&
+                    amYield?.activeRecordingConfigurations?.any {
+                        it.clientAudioSessionId == rec.audioSessionId && it.isClientSilenced
+                    } == true
+                } catch (ignored: Exception) { false }
+                if (otherRecording || silenced) {
+                    Log.i(TAG, "yield mic to other app, releasing silenced=" + silenced)
                     return true
                 }
                 val n = rec.read(buf, 0, buf.size)
@@ -176,6 +184,8 @@ class Recorder(ctx: Context, private val listener: WakeListener?) {
                 var energy = 0L
                 for (i in 0 until n) energy += Math.abs(buf[i].toInt())
                 val avg = energy / n
+                level = (avg / 5000f).coerceIn(0f, 1f); levelAt = now
+                if (avg > 1200) voiceAt = now
                 if (avg > 1200) {
                     lastVoiceAt = now
                     if (now - voiceNotifiedAt > 5000) {
@@ -242,6 +252,9 @@ class Recorder(ctx: Context, private val listener: WakeListener?) {
 
     companion object {
         private const val TAG = "IslandRecorder"
+        @Volatile var level = 0f
+        @Volatile var levelAt = 0L
+        @Volatile var voiceAt = 0L
         internal const val SAMPLE_RATE = 16000
         private const val SEGMENT_MS = 20_000L
 
