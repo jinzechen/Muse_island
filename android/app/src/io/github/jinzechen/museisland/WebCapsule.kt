@@ -657,12 +657,55 @@ class WebCapsule private constructor(c: Context) {
 
     /** 用户点「立刻再试一次」：失败后是新一轮；还在拨就别傻等，立刻换下一招。 */
     /** s144 文件卡点按下载：复用 WebDownload 通道落 Download。 */
+    /** s205:共享到其他软件打开——同源 fetch 取字节落私有 shared/,
+     *  经只读 provider 临时授权,ACTION_SEND 选择器;大文件退下载。 */
+    fun shareFile(name: String, url: String) {
+        main.post {
+            val wv = web ?: run { android.widget.Toast.makeText(ctx,"网页还没起来,稍等再共享",android.widget.Toast.LENGTH_SHORT).show(); return@post }
+            android.widget.Toast.makeText(ctx,"正在准备「" + name + "」…",android.widget.Toast.LENGTH_SHORT).show()
+            val js = "(async()=>{try{var r=await fetch(" + org.json.JSONObject.quote(url) +
+                ",{credentials:'include'});if(!r.ok)return '';var b=await r.arrayBuffer();" +
+                "if(b.byteLength>33554432)return 'TOOBIG';var u=new Uint8Array(b),o='';" +
+                "for(var i=0;i<u.length;i+=32768)o+=String.fromCharCode.apply(null,u.subarray(i,i+32768));" +
+                "return btoa(o);}catch(e){return '';}})()"
+            wv.evaluateJavascript(js) { v ->
+                val t = try { org.json.JSONArray("[" + (v ?: "null") + "]").optString(0) }
+                    catch (e: Exception) { "" }
+                when {
+                    t == "TOOBIG" -> { android.widget.Toast.makeText(ctx,"文件太大,改走下载",android.widget.Toast.LENGTH_SHORT).show(); downloadFile(name, url) }
+                    t.isEmpty() -> android.widget.Toast.makeText(ctx,"共享没取到文件,点下载钮可直接下载",android.widget.Toast.LENGTH_SHORT).show()
+                    else -> Thread {
+                        try {
+                            val dir = java.io.File(ctx.filesDir, "shared").apply { mkdirs() }
+                            val safe = name.replace(Regex("[^\\w.\\-\\u4e00-\\u9fff ]"), "_")
+                            val f = java.io.File(dir, safe)
+                            f.writeBytes(android.util.Base64.decode(t, android.util.Base64.DEFAULT))
+                            val uri = LogFileProvider.sharedUriFor(safe)
+                            val mime = android.webkit.MimeTypeMap.getSingleton()
+                                .getMimeTypeFromExtension(safe.substringAfterLast('.', "").lowercase())
+                                ?: if (safe.endsWith(".md", true)) "text/markdown" else "application/octet-stream"
+                            val send = android.content.Intent(android.content.Intent.ACTION_SEND).apply {
+                                type = mime
+                                putExtra(android.content.Intent.EXTRA_STREAM, uri)
+                                addFlags(android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                            }
+                            main.post {
+                                ctx.startActivity(android.content.Intent.createChooser(send, "共享到其他软件打开")
+                                    .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK))
+                            }
+                        } catch (e: Exception) { main.post { android.widget.Toast.makeText(ctx,"共享失败:" + e.message,android.widget.Toast.LENGTH_LONG).show() } }
+                    }.start()
+                }
+            }
+        }
+    }
+
     fun fetchFileText(url: String, cb: (String?) -> Unit) {
         main.post {
             val wv = web
             if (wv == null) { cb(null); return@post }
             val js = "(async()=>{try{var r=await fetch(" + org.json.JSONObject.quote(url) +
-                ",{credentials:'include'});if(!r.ok)return '';var ct=(r.headers.get('content-type')||'');if(/text.html/i.test(ct))return '';var t=await r.text();if(/^\\s*<!doctype html/i.test(t))return '';return t.slice(0,524288);}catch(e){return '';}})()"
+                ",{credentials:'include'});if(!r.ok)return '';var ct=(r.headers.get('content-type')||'');if(/text.html/i.test(ct)&&!/markdown|text.plain|octet-stream/i.test(ct))return '';var t=await r.text();if(/^\\s*<!doctype html/i.test(t))return '';return t.slice(0,524288);}catch(e){return '';}})()"
             wv.evaluateJavascript(js) { v ->
                 val t = try { org.json.JSONArray("[" + (v ?: "null") + "]").optString(0) }
                     catch (e: Exception) { "" }
@@ -965,8 +1008,9 @@ class WebCapsule private constructor(c: Context) {
     private fun applyInsetMargin() {
         val wv = web ?: return
         val lp = wv.layoutParams as? android.widget.FrameLayout.LayoutParams ?: return
-        if (lp.topMargin != 0 || lp.bottomMargin != webBottomInsetPx) {
-            lp.topMargin = 0
+        val topInset = webTopInsetPx()
+        if (lp.topMargin != topInset || lp.bottomMargin != webBottomInsetPx) {
+            lp.topMargin = topInset
             lp.bottomMargin = webBottomInsetPx
             wv.layoutParams = lp
         }
@@ -1002,6 +1046,13 @@ class WebCapsule private constructor(c: Context) {
         return if (id > 0) ctx.resources.getDimensionPixelSize(id)
             else (40 * ctx.resources.displayMetrics.density).toInt()
     }
+
+    /** 网页避岛:岛垂入状态栏以下部分+8dp,岛几何不动。 */
+    fun webTopInsetPx(): Int {
+        val over = IslandGate.islandHeightPx - webTopPx()
+        return if (over > 0) over + (8 * ctx.resources.displayMetrics.density).toInt() else 0
+    }
+    fun refreshTopInset() { main.post { if (borrowed) applyInsetMargin() } }
 
     private fun layoutCard(): Boolean {
         val wv = web ?: return false
@@ -1044,7 +1095,7 @@ class WebCapsule private constructor(c: Context) {
         wv.layoutParams = android.widget.FrameLayout.LayoutParams(
             android.widget.FrameLayout.LayoutParams.MATCH_PARENT,
             android.widget.FrameLayout.LayoutParams.MATCH_PARENT).apply {
-            topMargin = 0; bottomMargin = webBottomInsetPx }
+            topMargin = webTopInsetPx(); bottomMargin = webBottomInsetPx }
         wm.updateViewLayout(root, p)
         // exclusion 照样设，免费的：探针判断 HyperOS 大概率不认（左右边缘
         // 归小米 FSG），认了是赚、不认不亏，正确性不押在它身上。AOSP 每边

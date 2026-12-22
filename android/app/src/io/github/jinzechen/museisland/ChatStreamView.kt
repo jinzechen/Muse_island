@@ -79,7 +79,7 @@ class ChatStreamView(ctx: Context) : FrameLayout(ctx) {
 
     /**
      * 官网真文字（字幕和打字回复都是它）：同一 id 原地更新，新 id 才新起
-     * 一条。协调者只喂 IslandState 的 lastCaptionId/Text，本地绝不另抄一份。
+     * 一条。协调者只喂 FocusNotif 的 lastCaptionId/Text，本地绝不另抄一份。
      */
     fun upsertCaption(id: String, text: String) {
         val body = text.trim()
@@ -116,7 +116,8 @@ class ChatStreamView(ctx: Context) : FrameLayout(ctx) {
      * HIG：文件名中间省略保扩展名、副行带大小、命中区≥48dp、成败就近明说。
      */
     fun setCaptionFiles(id: String, json: String, onDownload: (WebFile) -> Unit,
-        onPreview: (WebFile) -> Unit = onDownload) {
+        onPreview: (WebFile) -> Unit = onDownload,
+        onShare: (WebFile) -> Unit = onDownload) {
         val files = ArrayList<WebFile>()
         try {
             val arr = org.json.JSONArray(json)
@@ -148,26 +149,32 @@ class ChatStreamView(ctx: Context) : FrameLayout(ctx) {
                 setPadding(dp(8), dp(6), dp(14), dp(6))
                 minimumHeight = dp(56)
                 isClickable = true
-                contentDescription = "文件 " + f.name + "，点按下载到 Download 文件夹"
+                contentDescription = "文件 " + f.name + if (f.isMd) "，点按预览，下载钮下载" else "，点按下载到 Download 文件夹"
                 setOnClickListener { if (f.isMd) onPreview(f) else onDownload(f) }
             }
+            // s204/s205:下载钮+共享钮贴在文件右边,点卡预览
             val btn = iconOnlyButton(context, "download",
                 "下载 " + f.name + " 到 Download 文件夹",
                 IslandColors.GRAY_BTN_DIM, IslandColors.TEXT, iconDp = 22)
             btn.setOnClickListener { onDownload(f) }
-            card.addView(btn, LinearLayout.LayoutParams(dp(48), dp(48)))
+            val shareBtn = iconOnlyButton(context, "share",
+                "共享 " + f.name + " 到其他软件打开",
+                IslandColors.GRAY_BTN_DIM, IslandColors.TEXT, iconDp = 22)
+            shareBtn.setOnClickListener { onShare(f) }
             val col = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
             col.addView(TextView(context).apply {
                 text = f.name; textSize = 16f; setTextColor(IslandColors.TEXT)
                 maxLines = 1; ellipsize = android.text.TextUtils.TruncateAt.MIDDLE
             })
             col.addView(TextView(context).apply {
-                text = listOf(ext, f.size, "点按下载到 Download")
+                text = listOf(ext, f.size, if (f.isMd) "点按预览 · 下载钮下载" else "点按下载到 Download")
                     .filter { it.isNotEmpty() }.joinToString(" · ")
                 textSize = 13f; setTextColor(IslandColors.TEXT_SEC); maxLines = 1
             })
             card.addView(col, LinearLayout.LayoutParams(0,
-                LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { leftMargin = dp(10) })
+                LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { leftMargin = dp(4) })
+            card.addView(btn, LinearLayout.LayoutParams(dp(48), dp(48)))
+            card.addView(shareBtn, LinearLayout.LayoutParams(dp(48), dp(48)))
             e.files.addView(card, LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(8) })
@@ -199,7 +206,7 @@ class ChatStreamView(ctx: Context) : FrameLayout(ctx) {
         setMeta(key, "没发出去" + if (reason.isNotEmpty()) " · $reason" else "", onRetry)
     }
 
-    /** 送达队列的用户条目：用队列 id 当键，重启后同一条还是同一条（集成补的口子）。 */
+    /** 送达队列的用户条目：用队列 id 当键，重启后同一条还是同一条（十四问集成补的口子）。 */
     fun addUser(key: String, text: String): String {
         entries.lastOrNull { it.key == key }?.let { return key }
         val e = newEntry(key, Who.USER, text.trim())
@@ -392,7 +399,7 @@ class ChatStreamView(ctx: Context) : FrameLayout(ctx) {
     }
 
     /**
-     * 提取到的当前屏幕文字（）：一张玻璃气泡，头一行说清哪一屏、
+     * 提取到的当前屏幕文字（收官段）：一张玻璃气泡，头一行说清哪一屏、
      * 多少条，正文是整理好的人读顺序。长按整张复制正文，下面还有复制
      * 和发给助手两颗图标钮——复制这种事不该靠猜手势。
      */

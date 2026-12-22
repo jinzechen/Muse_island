@@ -101,9 +101,13 @@ class ScreenRecordActivity : Activity() {
                 return true
             }
             if (LockGate.blocked(ctx, "录屏")) return false
+            // s198 root直录免弹窗:先走su screenrecord,失败服务内退官方弹窗
             return try {
-                ctx.startActivity(Intent(ctx, ScreenRecordActivity::class.java)
-                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)); true
+                val i = Intent(ctx, ScreenRecordService::class.java)
+                    .setAction(ScreenRecordService.ACTION_ROOT_START)
+                if (Build.VERSION.SDK_INT >= 26) ctx.startForegroundService(i)
+                else ctx.startService(i)
+                true
             } catch (e: Exception) { false }
         }
     }
@@ -117,6 +121,11 @@ class ScreenRecordService : Service() {
     private var outFd: ParcelFileDescriptor? = null
     private var outFile: File? = null
     private val main = Handler(Looper.getMainLooper())
+    @Volatile private var rootMode = false
+    @Volatile private var rootStop = false
+    private var rootThread: Thread? = null
+    private var micRecorder: MediaRecorder? = null
+    private var micFile: File? = null
     private val ticker = object : Runnable {
         override fun run() {
             if (!ScreenRecordState.recording) return
@@ -129,7 +138,21 @@ class ScreenRecordService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
-            ACTION_STOP -> { stopRecording("用户停止"); return START_NOT_STICKY }
+            ACTION_STOP -> {
+                if (rootMode) stopRootRecording() else stopRecording("用户停止")
+                return START_NOT_STICKY
+            }
+            ACTION_ROOT_START -> {
+                if (ScreenRecordState.recording) return START_NOT_STICKY
+                ensureChannel()
+                try {
+                    if (Build.VERSION.SDK_INT >= 29) startForeground(NOTIF_ID, buildNotif(),
+                        ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE)
+                    else startForeground(NOTIF_ID, buildNotif())
+                } catch (e: Exception) { RunLog.w("录屏", "root前台失败:" + e.message) }
+                startRootRecording()
+                return START_NOT_STICKY
+            }
             ACTION_START -> {
                 if (ScreenRecordState.recording) return START_NOT_STICKY
                 ensureChannel()
@@ -289,11 +312,202 @@ class ScreenRecordService : Service() {
         super.onDestroy()
     }
 
+    // s198 root直录:su screenrecord免MediaProjection弹窗(HyperOS不认整屏config)。
+    // 单段上限180s故170s分段续录;screenrecord无音频,麦克风AAC并行,停录混流。
+    // su首次FINASU授权一次(记住后免弹窗);su失败退官方整屏弹窗并明说。
+    private fun suExec(cmd: String): Process =
+        ProcessBuilder("su", "-c", cmd).redirectErrorStream(true).start()
+
+    private fun startRootRecording() {
+        rootMode = true; rootStop = false
+        val base = "Island-" + SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(Date())
+        val dir = File(getExternalFilesDir(null), "recordings").apply { mkdirs() }
+        rootThread = Thread {
+            val segments = ArrayList<File>()
+            var micOk = false
+            try {
+                // 先验su:没授权/被拒立刻退官方弹窗,不假装在录
+                val probe = suExec("id -u")
+                val uid = probe.inputStream.bufferedReader().readText().trim()
+                if (!probe.waitFor(20, java.util.concurrent.TimeUnit.SECONDS) || uid != "0")
+                    throw IllegalStateException("su未授权 uid=" + uid)
+                // 麦克风并行
+                try {
+                    val mf = File(dir, base + "-mic.m4a"); micFile = mf
+                    val mr = if (Build.VERSION.SDK_INT >= 31) MediaRecorder(this)
+                        else @Suppress("DEPRECATION") MediaRecorder()
+                    mr.setAudioSource(MediaRecorder.AudioSource.MIC)
+                    mr.setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
+                    mr.setAudioEncoder(MediaRecorder.AudioEncoder.AAC)
+                    mr.setAudioEncodingBitRate(96_000); mr.setAudioSamplingRate(44_100)
+                    mr.setOutputFile(mf.absolutePath); mr.prepare(); mr.start()
+                    micRecorder = mr; micOk = true
+                } catch (e: Exception) { RunLog.w("录屏", "root路麦克风失败,无声录:" + e.message) }
+                ScreenRecordState.recording = true
+                ScreenRecordState.startedAt = System.currentTimeMillis()
+                ScreenRecordState.notice = null; ScreenRecordState.changed()
+                main.post { notifyNow(); main.removeCallbacks(ticker); main.postDelayed(ticker, 1000) }
+                RunLog.i("录屏", "root直录开始 麦克风=" + micOk)
+                var idx = 0
+                while (!rootStop) {
+                    val tmp = "/data/local/tmp/nl-rec-" + base + "-" + idx + ".mp4"
+                    val seg = File(dir, base + "-seg" + idx + ".mp4")
+                    val cmd = "screenrecord --size 720x1560 --bit-rate 4000000 " +
+                        "--time-limit 170 " + tmp + " & echo \$! > /data/local/tmp/nl-rec.pid; wait; " +
+                        "chmod 644 " + tmp + "; cp " + tmp + " " + seg.absolutePath +
+                        "; chmod 644 " + seg.absolutePath + "; rm -f " + tmp
+                    val t0 = System.currentTimeMillis()
+                    val proc = suExec(cmd)
+                    proc.waitFor()
+                    if (seg.exists() && seg.length() > 10_000) segments.add(seg)
+                    else if (idx == 0 && System.currentTimeMillis() - t0 < 4000)
+                        throw IllegalStateException("screenrecord没起来")
+                    idx++
+                }
+            } catch (e: Exception) {
+                RunLog.w("录屏", "root直录失败退官方弹窗:" + e.message)
+                try { micRecorder?.stop() } catch (ignored: Exception) {}
+                try { micRecorder?.release() } catch (ignored: Exception) {}
+                micRecorder = null; rootMode = false
+                ScreenRecordState.recording = false
+                ScreenRecordState.notice = "root直录没成（" + e.message + "），改走系统授权弹窗。"
+                ScreenRecordState.changed()
+                main.post {
+                    try { startActivity(Intent(this, ScreenRecordActivity::class.java)
+                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) } catch (ignored: Exception) {}
+                    try { stopForeground(STOP_FOREGROUND_REMOVE) } catch (ignored: Exception) {}
+                    stopSelf()
+                }
+                return@Thread
+            }
+            // 停录收尾:混流分段+麦,落相册,发长按页
+            val dur = ScreenRecordState.elapsedText()
+            try { micRecorder?.stop() } catch (ignored: Exception) {}
+            try { micRecorder?.release() } catch (ignored: Exception) {}
+            micRecorder = null
+            var finalFile: File? = null
+            try {
+                finalFile = if (segments.size == 1 && !micOk) segments[0]
+                    else muxSegments(segments, if (micOk) micFile else null,
+                        File(dir, base + ".mp4"))
+            } catch (e: Exception) {
+                RunLog.w("录屏", "混流失败:" + e.message)
+                finalFile = segments.firstOrNull()
+            }
+            rootMode = false; ScreenRecordState.recording = false
+            main.removeCallbacks(ticker)
+            val uri = finalFile?.let { publishToAlbum(it, base + ".mp4") }
+            RunLog.i("录屏", "root直录停止 时长=" + dur + " 段=" + segments.size +
+                " 落点=" + (uri ?: finalFile?.absolutePath))
+            ScreenRecordState.notice = when {
+                uri != null -> SendQueue.enqueuePickedFile(applicationContext, uri)
+                    ?: "录好了（$dur），已存相册 Movies/Island，正在发到长按页。"
+                finalFile != null -> "录好了（$dur），存在 " + finalFile.absolutePath
+                else -> "录屏文件没找到。"
+            }
+            ScreenRecordState.changed()
+            main.post {
+                try { stopForeground(STOP_FOREGROUND_REMOVE) } catch (ignored: Exception) {}
+                stopSelf()
+            }
+        }.apply { isDaemon = true; start() }
+    }
+
+    private fun stopRootRecording() {
+        rootStop = true
+        Thread {
+            try { suExec("kill -INT \$(cat /data/local/tmp/nl-rec.pid 2>/dev/null)").waitFor() }
+            catch (ignored: Exception) {}
+        }.apply { isDaemon = true }.start()
+    }
+
+    private fun publishToAlbum(file: File, name: String): Uri? {
+        if (Build.VERSION.SDK_INT < 29) return null
+        return try {
+            val values = ContentValues().apply {
+                put(MediaStore.Video.Media.DISPLAY_NAME, name)
+                put(MediaStore.Video.Media.MIME_TYPE, "video/mp4")
+                put(MediaStore.Video.Media.RELATIVE_PATH, "Movies/Island")
+                put(MediaStore.Video.Media.IS_PENDING, 1)
+            }
+            val uri = contentResolver.insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, values)
+                ?: return null
+            contentResolver.openOutputStream(uri)?.use { out ->
+                file.inputStream().use { it.copyTo(out, 64 * 1024) }
+            }
+            contentResolver.update(uri, ContentValues().apply {
+                put(MediaStore.Video.Media.IS_PENDING, 0)
+            }, null, null)
+            uri
+        } catch (e: Exception) { RunLog.w("录屏", "落相册失败:" + e.message); null }
+    }
+
+    /** 分段视频+麦音频混成一份mp4:逐段拷视频轨(时间偏移累加),音频整轨拷。 */
+    private fun muxSegments(segments: List<File>, audio: File?, out: File): File {
+        val muxer = android.media.MediaMuxer(out.absolutePath,
+            android.media.MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+        var videoTrack = -1; var audioTrack = -1
+        fun trackOf(ex: android.media.MediaExtractor, mimePrefix: String): Int {
+            for (i in 0 until ex.trackCount) {
+                val m = ex.getTrackFormat(i).getString(android.media.MediaFormat.KEY_MIME) ?: ""
+                if (m.startsWith(mimePrefix)) return i
+            }
+            return -1
+        }
+        // 先定轨格式
+        val first = android.media.MediaExtractor(); first.setDataSource(segments[0].absolutePath)
+        val vt = trackOf(first, "video/")
+        if (vt >= 0) videoTrack = muxer.addTrack(first.getTrackFormat(vt))
+        first.release()
+        var audioEx: android.media.MediaExtractor? = null; var at = -1
+        if (audio != null && audio.exists() && audio.length() > 1000) {
+            audioEx = android.media.MediaExtractor(); audioEx.setDataSource(audio.absolutePath)
+            at = trackOf(audioEx, "audio/")
+            if (at >= 0) audioTrack = muxer.addTrack(audioEx.getTrackFormat(at))
+        }
+        muxer.start()
+        val buf = java.nio.ByteBuffer.allocate(1024 * 1024)
+        val info = android.media.MediaCodec.BufferInfo()
+        var offsetUs = 0L
+        for (seg in segments) {
+            val ex = android.media.MediaExtractor(); ex.setDataSource(seg.absolutePath)
+            val t = trackOf(ex, "video/")
+            if (t >= 0 && videoTrack >= 0) {
+                ex.selectTrack(t); var lastUs = 0L
+                while (true) {
+                    info.size = ex.readSampleData(buf, 0)
+                    if (info.size < 0) break
+                    info.presentationTimeUs = offsetUs + ex.sampleTime
+                    info.flags = ex.sampleFlags; info.offset = 0
+                    lastUs = ex.sampleTime
+                    muxer.writeSampleData(videoTrack, buf, info)
+                    ex.advance()
+                }
+                offsetUs += lastUs + 33_333
+            }
+            ex.release()
+        }
+        if (audioEx != null && at >= 0 && audioTrack >= 0) {
+            audioEx.selectTrack(at)
+            while (true) {
+                info.size = audioEx.readSampleData(buf, 0)
+                if (info.size < 0) break
+                info.presentationTimeUs = audioEx.sampleTime
+                info.flags = audioEx.sampleFlags; info.offset = 0
+                muxer.writeSampleData(audioTrack, buf, info)
+                audioEx.advance()
+            }
+        }
+        audioEx?.release()
+        muxer.stop(); muxer.release()
+        return out
+    }
+
     private fun ensureChannel() {
         if (Build.VERSION.SDK_INT < 26) return
         val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         if (nm.getNotificationChannel(CHANNEL) == null)
-            nm.createNotificationChannel(NotificationChannel(CHANNEL, "录屏",
+            nm.createNotificationChannel(NotificationChannel(CHANNEL, "助手录屏",
                 NotificationManager.IMPORTANCE_LOW))
     }
 
@@ -304,7 +518,7 @@ class ScreenRecordService : Service() {
         val b = if (Build.VERSION.SDK_INT >= 26) Notification.Builder(this, CHANNEL)
             else @Suppress("DEPRECATION") Notification.Builder(this)
         return b.setSmallIcon(android.R.drawable.presence_video_online)
-            .setContentTitle("录屏中 " + if (ScreenRecordState.recording) ScreenRecordState.elapsedText() else "")
+            .setContentTitle("助手录屏中 " + if (ScreenRecordState.recording) ScreenRecordState.elapsedText() else "")
             .setContentText("点停止结束，录完自动发到长按页")
             .setOngoing(true).setOnlyAlertOnce(true)
             .addAction(android.R.drawable.ic_media_pause, "停止", stop)
@@ -321,6 +535,7 @@ class ScreenRecordService : Service() {
     companion object {
         const val ACTION_START = "io.github.jinzechen.museisland.RECORD_START"
         const val ACTION_STOP = "io.github.jinzechen.museisland.RECORD_STOP"
+        const val ACTION_ROOT_START = "io.github.jinzechen.museisland.RECORD_ROOT_START"
         private const val CHANNEL = "island-screen-record"
         private const val NOTIF_ID = 73173
     }

@@ -11,7 +11,7 @@ import java.io.File
 import java.io.FileNotFoundException
 
 /**
- * 日志分享的只读文件通道（ ）。
+ * 日志分享的只读文件通道（2026-12-21 十四问）。
  *
  * 标准做法是 AndroidX 的 FileProvider，但这个包是 kotlinc 手工构建、
  * 没 Gradle 没 AndroidX，引 AAR 就破了「纯原生不引依赖」。自己写一个
@@ -25,8 +25,9 @@ class LogFileProvider : ContentProvider() {
 
     private fun resolve(uri: Uri): File {
         val ctx = context ?: throw FileNotFoundException("no context")
-        val base = File(ctx.filesDir, "logs").canonicalFile
-        val name = uri.pathSegments.joinToString("/")
+        val base = File(ctx.filesDir, if (uri.pathSegments.firstOrNull() == "shared") "shared" else "logs").canonicalFile
+        val segs = if (uri.pathSegments.firstOrNull() == "shared") uri.pathSegments.drop(1) else uri.pathSegments
+        val name = segs.joinToString("/")
         val f = File(base, name).canonicalFile
         if (!f.path.startsWith(base.path + File.separator))
             throw FileNotFoundException("outside logs")
@@ -55,7 +56,10 @@ class LogFileProvider : ContentProvider() {
         return cur
     }
 
-    override fun getType(uri: Uri): String = "text/plain"
+    override fun getType(uri: Uri): String =
+        android.webkit.MimeTypeMap.getSingleton()
+            .getMimeTypeFromExtension(uri.lastPathSegment?.substringAfterLast('.', "")?.lowercase())
+            ?: if (uri.lastPathSegment?.endsWith(".md", true) == true) "text/markdown" else "application/octet-stream"
     override fun insert(uri: Uri, values: ContentValues?): Uri? = null
     override fun delete(uri: Uri, selection: String?, selectionArgs: Array<out String>?): Int = 0
     override fun update(uri: Uri, values: ContentValues?, selection: String?,
@@ -65,5 +69,7 @@ class LogFileProvider : ContentProvider() {
         const val AUTHORITY = "io.github.jinzechen.museisland.logs"
         fun uriFor(fileName: String): Uri =
             Uri.parse("content://" + AUTHORITY + "/" + Uri.encode(fileName, "/"))
+        fun sharedUriFor(fileName: String): Uri =
+            Uri.parse("content://" + AUTHORITY + "/shared/" + Uri.encode(fileName, "/"))
     }
 }

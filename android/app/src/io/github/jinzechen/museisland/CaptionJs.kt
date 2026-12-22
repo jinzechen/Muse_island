@@ -98,13 +98,28 @@ function __capFiles(el){var out=[],seen={};try{var as=el.querySelectorAll('a[hre
   if(!(dl!==null||media||ext||/\/(download|downloads|attachment|attachments|files?)\//i.test(path)||href.indexOf('blob:')===0||href.indexOf('data:')===0))continue;
   if(/^(javascript:|#)/.test(href))continue;
   seen[href]=1;var name=(dl||'').trim();
-  if(!name){var t=(a.textContent||'').trim().replace(/\s+/g,' ');if(/\.[a-z0-9]{1,8}$/i.test(t)&&t.length<120)name=t;}
-  if(!name){try{name=decodeURIComponent(path.split('/').pop()||'');}catch(e){name=path.split('/').pop()||'';}}
+  // s199真名深搜:属性名>祖先文本里的文件名(含中文)>URL尾段;哈希假名不用
+  function __fn(t){t=(t||'').trim().replace(/\s+/g,' ');
+   var m=t.match(/[^\s/\\:*?"<>|]{1,100}\.(md|markdown|pdf|docx?|xlsx?|pptx?|txt|csv|json|zip|mp4|mov|mp3|wav|png|jpe?g|gif|webp|apk)\b/i);
+   return m?m[0]:'';}
+  function __hashy(n){return /^[a-f0-9]{16,}$/i.test(n.replace(/\.[a-z0-9]+$/i,''));}
+  if(!name||__hashy(name)){var cand=[a.getAttribute&&a.getAttribute('aria-label'),
+    a.getAttribute&&a.getAttribute('title'),a.getAttribute&&a.getAttribute('data-filename'),
+    a.getAttribute&&a.getAttribute('alt')];
+   for(var ci=0;ci<cand.length&&!__fn(name);ci++){var f0=__fn(cand[ci]);if(f0)name=f0;}}
+  if(!__fn(name)){var node=a;
+   for(var d2=0;d2<6&&node;d2++,node=node.parentElement){
+    if((node.textContent||'').length>220)continue;
+    var f1=__fn(node.textContent);if(f1&&!__hashy(f1)){name=f1;break;}}}
+  if(!name||__hashy(name)){try{name=decodeURIComponent(path.split('/').pop()||'');}catch(e){name=path.split('/').pop()||'';}}
   if(!name)name='download';
+  if(__hashy(name))name='文件';
   // s192:卡名无扩展名时从卡面类型字(MD/PDF等)补扩展名,预览/下载才认得出
-  if(!/\.[a-z0-9]{1,8}$/i.test(name)){var card=(a.closest&&a.closest('a,button,div'))||a.parentElement;
-   var ct=card?(card.textContent||''):'';var em=ct.match(/\b(MD|PDF|DOCX?|XLSX?|PPTX?|TXT|CSV|JSON|ZIP|MP4|MOV|MP3|WAV|PNG|JPG|JPEG|GIF|WEBP|APK)\b/);
-   if(em)name=name+'.'+em[1].toLowerCase();}
+  if(!/\.[a-z0-9]{1,8}$/i.test(name)){var card=a,ct='';
+   for(var d3=0;d3<6&&card;d3++,card=card.parentElement)ct+=' '+(card.textContent||'');
+   // s202:md卡图标常是png,类型字同现时md优先,不许识别成markdown png
+   var em=ct.match(/\b(MD|MARKDOWN)\b/i)||ct.match(/\b(PDF|DOCX?|XLSX?|PPTX?|TXT|CSV|JSON|ZIP|MP4|MOV|MP3|WAV|PNG|JPG|JPEG|GIF|WEBP|APK)\b/);
+   if(em)name=name+'.'+(em[1].toLowerCase()==='markdown'?'md':em[1].toLowerCase());}
   var size='',p=a.parentElement;
   for(var d=0;d<3&&p;d++,p=p.parentElement){var m=(p.textContent||'').match(/(\d+(?:\.\d+)?\s*(?:B|KB|MB|GB))/i);if(m){size=m[1].replace(/\s+/g,'');break;}}
   out.push({name:name.slice(0,120),url:href,size:size});if(out.length>=12)break;}}catch(e){}return out;}

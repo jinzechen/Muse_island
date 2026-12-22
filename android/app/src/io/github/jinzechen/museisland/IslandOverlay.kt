@@ -473,7 +473,10 @@ class IslandOverlay(private val svc: AccessibilityService) {
                     System.currentTimeMillis()
                 if (left > 0) main.postDelayed(statusExpiryTick, left)
             }
-            pill?.let { if (it.height > 0) IslandGate.islandHeightPx = it.height }
+            pill?.let { if (it.height > 0 && kotlin.math.abs(it.height - IslandGate.islandHeightPx) > 4) {
+                IslandGate.islandHeightPx = it.height
+                try { WebCapsule.get(svc).refreshTopInset() } catch (e: Exception) {}
+            } }
             val screenOn = try { (svc.getSystemService(Context.POWER_SERVICE) as android.os.PowerManager).isInteractive } catch (e: Exception) { true }
             avatarView?.setActive(screenOn)
             val callView = callAvatar

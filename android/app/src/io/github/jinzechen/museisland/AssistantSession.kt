@@ -1106,7 +1106,8 @@ class AssistantSession(ctx: Context) : VoiceInteractionSession(ctx) {
                                 panel?.mdPreview?.show(f.name, text)
                             }
                         }
-                    })
+                    },
+                    { f -> WebCapsule.get(context).shareFile(f.name, f.url) })
         }
         // 状态过期了形象也回常态：页面冻住时头像 sha 跟状态词一起冻，
         // 只修文字不修形象，岛和面板还是会挂着一副旧活儿的样子
