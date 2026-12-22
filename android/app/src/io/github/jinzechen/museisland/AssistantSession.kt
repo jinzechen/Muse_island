@@ -95,6 +95,8 @@ class AssistantSession(ctx: Context) : VoiceInteractionSession(ctx) {
     private var imeWebPx = 0
     private var lastImeKey = ""
     private var keyboardUpNow = false
+    private var lastAppliedIme = -1
+    private var imeSettle: Runnable? = null
 
     /**
      * 键盘避让一处算（上游 v39+v40）。ime=三路取大。
@@ -104,9 +106,21 @@ class AssistantSession(ctx: Context) : VoiceInteractionSession(ctx) {
      * 一像素不差。面板态键盘照旧喂 panel/dock 内缩，不藏坞。
      * 键盘起落同时让麦：持续录音在 ShellService、通话麦在这里转交。
      */
-    private fun applyImeLayout(why: String) {
+    private fun applyImeLayout(why: String, force: Boolean = false) {
         val ctx = context
-        val ime = maxOf(imeSessionPx, imeWebPx, ImeWatch.heightPx)
+        // v45:网页/窗口表两路只在网页态认,残留高度不许带回面板藏坞
+        val web0 = Surface.current == SurfaceState.WEB
+        val ime = if (web0) maxOf(imeSessionPx, imeWebPx, ImeWatch.heightPx) else imeSessionPx
+        val up0 = ime > dp(80)
+        if (Surface.current == SurfaceState.PANEL) dock?.visibility = View.VISIBLE
+        else if (web0) dock?.visibility = if (up0) View.INVISIBLE else View.VISIBLE
+        if (up0 && up0 == keyboardUpNow && !force && ime != lastAppliedIme) {
+            // 候选条抖动去抖300ms,打字期间几何冻结防吞字
+            imeSettle?.let { h.removeCallbacks(it) }
+            val r = Runnable { applyImeLayout("去抖落几何", true) }
+            imeSettle = r; h.postDelayed(r, 300); return
+        }
+        lastAppliedIme = ime
         val nav = 0
         val p = panel; val d = dock
         val rootH = outer?.height ?: 0
@@ -133,10 +147,8 @@ class AssistantSession(ctx: Context) : VoiceInteractionSession(ctx) {
             // 底带只留上带：下沿收到键盘上沿上方，键盘区不画底
             updateBackdropBand(rootH, webInset)
         } else {
-            if (web) {
-                dock?.visibility = View.VISIBLE
-                webEnergy?.visibility = View.VISIBLE
-            }
+            dock?.visibility = View.VISIBLE // v45:面板态也恢复,旧写法只恢复网页态
+            if (web) webEnergy?.visibility = View.VISIBLE
             for (e in listOf(webEdgeLeft, webEdgeRight)) e?.let {
                 val lp = it.layoutParams as FrameLayout.LayoutParams
                 if (lp.bottomMargin != dp(240)) { lp.bottomMargin = dp(240); it.layoutParams = lp }
@@ -314,7 +326,7 @@ class AssistantSession(ctx: Context) : VoiceInteractionSession(ctx) {
         // 左右带 56dp 贴边、只守中段：全高带会把网页上下图标全吃了，
         // 点按整串被吞。上下图标区（顶 180/底 240dp）不进带，点按直达
         // 网页；中段贴边滑原生快认，带内短点按转发网页（onEdgeTap）。
-        val stripW = dp(56)
+        val stripW = dp(36) // v45 边缘带收窄到系统全面屏手势宽
         val onEdgeClaim = {
             if (Surface.current == SurfaceState.WEB)
                 Surface.go(SurfaceState.PANEL, "原生边缘带朝里滑")
@@ -927,6 +939,8 @@ class AssistantSession(ctx: Context) : VoiceInteractionSession(ctx) {
 
     // ---------- 刷新 ----------
     private fun refresh() {
+        if (Surface.current == SurfaceState.PANEL && dock?.visibility != View.VISIBLE)
+            dock?.visibility = View.VISIBLE
         val snap = IslandPhase.snapshot()
         panel?.update(snap)
         dock?.syncFromPhase()

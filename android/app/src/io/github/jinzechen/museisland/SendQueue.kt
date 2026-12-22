@@ -1076,7 +1076,7 @@ object SendQueue {
                     "输入框里有附件挡着，点下面清理就能接着发"
                 else -> "排队中"
             }
-            State.SENDING -> if (e.clickedAt > 0) "已经点发送了，等官网对话确认"
+            State.SENDING -> if (e.clickedAt > 0) "发送中…"
                 else "发送中"
             State.DELIVERED -> when (e.imgState) {
                 ImgState.WAITING -> if (e.source == Source.FILE &&
