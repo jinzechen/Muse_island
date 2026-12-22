@@ -39,7 +39,8 @@ class ChatStreamView(ctx: Context) : FrameLayout(ctx) {
         val key: String, val who: Who, val root: LinearLayout,
         val text: TextView, val meta: TextView, val actions: LinearLayout,
         val imgWrap: FrameLayout, val img: android.widget.ImageView,
-        val imgStatus: TextView, val files: LinearLayout
+        val imgStatus: TextView, val files: LinearLayout,
+        val playBadge: TextView, val durBadge: TextView
     ) { var body: String = "" }
 
     private val scroll = FadingScrollView(ctx)
@@ -229,6 +230,85 @@ class ChatStreamView(ctx: Context) : FrameLayout(ctx) {
         if (h > maxH) { h = maxH; w = (bmp.width.toFloat() * h / bmp.height).toInt() }
         e.imgWrap.layoutParams = LinearLayout.LayoutParams(w, h).apply { topMargin = dp(6) }
         e.imgWrap.visibility = VISIBLE
+        if (following) scrollToBottom()
+    }
+
+    /** s168视频卡:海报+播放徽+时长,点卡内嵌播放/暂停。无海报也占位显示。 */
+    fun setQueueVideo(key: String, thumb: java.io.File?, video: java.io.File?,
+                      durationMs: Long, sizeBytes: Long) {
+        val e = entries.lastOrNull { it.key == key } ?: return
+        if (thumb != null && thumb.exists()) setQueueImage(key, thumb)
+        else {
+            e.imgWrap.layoutParams = LinearLayout.LayoutParams(dp(232), dp(150)).apply {
+                topMargin = dp(6)
+            }
+            e.imgWrap.visibility = VISIBLE
+        }
+        e.playBadge.visibility = VISIBLE
+        val sec = durationMs / 1000
+        e.durBadge.text = if (durationMs > 0)
+            String.format("%d:%02d", sec / 60, sec % 60) else ""
+        e.durBadge.visibility = if (durationMs > 0) VISIBLE else GONE
+        e.imgWrap.contentDescription = "视频" +
+            (if (durationMs > 0) " " + e.durBadge.text else "") + "，点按播放"
+        if (video != null && video.exists()) {
+            e.imgWrap.isClickable = true
+            e.imgWrap.setOnClickListener {
+                try {
+                    val vv = android.widget.VideoView(context)
+                    vv.setVideoPath(video.absolutePath)
+                    e.imgWrap.addView(vv, LayoutParams(
+                        LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
+                    e.playBadge.visibility = GONE
+                    vv.setOnCompletionListener {
+                        e.imgWrap.removeView(vv); e.playBadge.visibility = VISIBLE
+                    }
+                    vv.start()
+                    RunLog.i("按钮", "你点开对话框视频卡播放")
+                } catch (x: Exception) {
+                    RunLog.w("按钮", "视频卡播放失败:" + x.javaClass.simpleName)
+                }
+            }
+        }
+        if (following) scrollToBottom()
+    }
+
+    /** s168全文件卡:非图非视频也显示扩展名/名字/大小,不只剩一行文件名。 */
+    fun setQueueFileCard(key: String, name: String, mime: String, sizeBytes: Long) {
+        val e = entries.lastOrNull { it.key == key } ?: return
+        val sig = name + "/" + sizeBytes
+        if (e.files.tag == sig) { e.files.visibility = VISIBLE; return }
+        e.files.tag = sig; e.files.removeAllViews(); e.files.visibility = VISIBLE
+        val ext = name.substringAfterLast('.', mime.substringAfterLast('/'))
+            .uppercase().take(8).ifEmpty { "FILE" }
+        val card = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
+            background = roundedBg(IslandColors.GLASS_FILL, dp(16).toFloat(),
+                IslandColors.BORDER_SOFT, dp(1))
+            setPadding(dp(12), dp(10), dp(14), dp(10)); minimumHeight = dp(56)
+            contentDescription = "文件 " + name
+        }
+        card.addView(TextView(context).apply {
+            text = ext; textSize = 13f; gravity = Gravity.CENTER
+            setTextColor(IslandColors.TEXT)
+            background = roundedBg(IslandColors.GRAY_BTN_DIM, dp(10).toFloat())
+            setPadding(dp(8), dp(10), dp(8), dp(10))
+        }, LinearLayout.LayoutParams(dp(56), dp(48)))
+        val col = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
+        col.addView(TextView(context).apply {
+            text = name; textSize = 16f; setTextColor(IslandColors.TEXT)
+            maxLines = 1; ellipsize = android.text.TextUtils.TruncateAt.MIDDLE
+        })
+        col.addView(TextView(context).apply {
+            text = ext + " · " + FilePolicy.humanBytes(sizeBytes) +
+                (if (mime.isNotEmpty()) " · " + mime else "")
+            textSize = 13f; setTextColor(IslandColors.TEXT_SEC); maxLines = 1
+        })
+        card.addView(col, LinearLayout.LayoutParams(0,
+            LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { leftMargin = dp(10) })
+        e.files.addView(card, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(6) })
         if (following) scrollToBottom()
     }
 
@@ -423,6 +503,26 @@ class ChatStreamView(ctx: Context) : FrameLayout(ctx) {
                 leftMargin = dp(8); bottomMargin = dp(8)
             })
         }
+        // s168视频卡播放徽+时长胶囊(HIG:命中区大、状态就近)
+        val playBadge = TextView(ctx).apply {
+            text = "▶"; textSize = 26f; gravity = Gravity.CENTER
+            setTextColor(IslandColors.TEXT)
+            background = roundedBg(0xAA1C1C1E.toInt(), dp(28).toFloat())
+            visibility = GONE
+        }
+        imgWrap.addView(playBadge, LayoutParams(dp(56), dp(56)).apply {
+            gravity = Gravity.CENTER
+        })
+        val durBadge = TextView(ctx).apply {
+            textSize = 12f; setTextColor(IslandColors.TEXT)
+            background = roundedBg(0xCC1C1C1E.toInt(), dp(10).toFloat())
+            setPadding(dp(8), dp(3), dp(8), dp(3)); visibility = GONE
+        }
+        imgWrap.addView(durBadge, LayoutParams(
+            LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply {
+            gravity = Gravity.BOTTOM or Gravity.END
+            rightMargin = dp(8); bottomMargin = dp(8)
+        })
         root.addView(imgWrap)
         val filesBox = LinearLayout(ctx).apply {
             orientation = LinearLayout.VERTICAL; visibility = GONE
@@ -439,7 +539,7 @@ class ChatStreamView(ctx: Context) : FrameLayout(ctx) {
             LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT)
         lp.topMargin = if (entries.isEmpty()) 0 else dp(if (who == Who.NOTICE) 8 else 14)
         list.addView(root, lp)
-        val e = Entry(key, who, root, tv, meta, actRow, imgWrap, img, imgStatus, filesBox).apply { this.body = body }
+        val e = Entry(key, who, root, tv, meta, actRow, imgWrap, img, imgStatus, filesBox, playBadge, durBadge).apply { this.body = body }
         entries.add(e)
         while (entries.size > 60) { list.removeView(entries[0].root); entries.removeAt(0) }
         return e

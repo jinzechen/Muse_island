@@ -27,14 +27,16 @@ object ImeWatch {
             if (w.type != AccessibilityWindowInfo.TYPE_INPUT_METHOD) continue
             any = true
             val r = Rect(); w.getBoundsInScreen(r)
-            // 只认贴底的键盘窗；悬浮小键盘/候选条不算整键盘
-            if (r.height() > 0 && screenH > 0 && r.bottom >= screenH - 4)
-                h = maxOf(h, r.height())
+            // s168键盘窗底在导航栏上方,旧条件bottom>=屏高-4永假。
+            // 真高=物理屏底-窗顶(含导航栏截),网页底边才停键盘上沿。
+            if (r.height() > 0 && screenH > 0 && r.bottom >= screenH * 85 / 100 &&
+                r.top > screenH / 3)
+                h = maxOf(h, screenH - r.top)
         }
         val anyChanged = any != anyImeWindow; anyImeWindow = any
         if (h != heightPx || anyChanged) {
             heightPx = h
-            RunLog.i("键盘", "IME窗高=" + h + "px（无障碍窗口表）")
+            RunLog.i("键盘", "IME真高=" + h + "px 窗顶=" + (screenH - h) + "（无障碍窗口表,含导航栏截）")
             for (l in listeners) try { l(h) } catch (ignored: Exception) {}
         }
     }

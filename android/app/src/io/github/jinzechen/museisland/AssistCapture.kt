@@ -119,7 +119,21 @@ object AssistCapture {
                        val treeSource: String, val treeDropped: String,
                        val appPage: AppPage = AppPage.NONE) {   // 捕获时定死,切页标签不变
         /** 给模型看的控件文字。树被丢了就明说丢了，不留一个安静的空缺。 */
-        fun treeText(onlyIn: Rect? = null, cap: Int = 6000): String {
+        private fun pointInPolygon(x: Float, y: Float,
+                                   poly: List<android.graphics.PointF>): Boolean {
+            var inside = false; var j = poly.size - 1
+            for (i in poly.indices) {
+                val xi = poly[i].x; val yi = poly[i].y
+                val xj = poly[j].x; val yj = poly[j].y
+                if ((yi > y) != (yj > y) &&
+                    x < (xj - xi) * (y - yi) / (yj - yi) + xi) inside = !inside
+                j = i
+            }
+            return inside
+        }
+
+        fun treeText(onlyIn: Rect? = null, cap: Int = 6000,
+                     polygon: List<android.graphics.PointF> = emptyList()): String {
             val sb = StringBuilder()
             sb.append("当前应用：").append(when {
                 pkg == "io.github.jinzechen.museisland" -> "App 自己" + when (appPage) {
@@ -138,6 +152,9 @@ object AssistCapture {
             var n = 0
             for (node in nodes) {
                 if (onlyIn != null && !Rect.intersects(onlyIn, node.rect)) continue
+                // s168严格圈内:节点中心射线法在多边形内才收,圈外角落不带
+                if (polygon.size >= 3 && !pointInPolygon(
+                        node.rect.exactCenterX(), node.rect.exactCenterY(), polygon)) continue
                 val line = "\n[" + node.rect.left + "," + node.rect.top + " " +
                     node.rect.width() + "x" + node.rect.height() + "] " + node.text
                 if (sb.length + line.length > cap) { sb.append("\n…（文字太多，后面截断了）"); break }

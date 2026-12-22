@@ -156,6 +156,7 @@ object WebDownload {
             req.setNotificationVisibility(
                 DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
             req.setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, name)
+            req.setAllowedOverMetered(true); req.setAllowedOverRoaming(true)
             val dm = ctx.getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager
             val id = dm.enqueue(req)
             synchronized(pending) { pending[id] = name }
@@ -302,7 +303,12 @@ object WebDownload {
                             val status = cur.getInt(cur.getColumnIndexOrThrow(
                                 DownloadManager.COLUMN_STATUS))
                             if (status == DownloadManager.STATUS_SUCCESSFUL) {
-                                RunLog.i("下载", "系统下载完成 " + name)
+                                val bytes = try { cur.getLong(cur.getColumnIndexOrThrow(
+                                    DownloadManager.COLUMN_BYTES_DOWNLOADED_SO_FAR)) } catch (e: Exception) { -1L }
+                                val local = try { cur.getString(cur.getColumnIndexOrThrow(
+                                    DownloadManager.COLUMN_LOCAL_URI)) } catch (e: Exception) { "" }
+                                RunLog.i("下载", "系统下载完成 " + name + " 字节=" + bytes +
+                                    " 落点=" + local + " (系统DownloadManager,非aria2)")
                                 toast(c, "下载好了：" + name + "（Download 文件夹）")
                             } else {
                                 val reason = cur.getInt(cur.getColumnIndexOrThrow(

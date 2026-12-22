@@ -165,21 +165,16 @@ object FilePolicy {
 
     /** 选择器 MIME 表。上游 v40：以前只有图片通配+文档，图库里视频
      *  根本不显示（真机反馈）。图片/视频/音频通配 + 文档逐个列。 */
-    fun pickerTypes(): Array<String> =
-        (listOf("image/*", "video/*", "audio/*") + DOC_MIMES).toTypedArray()
+    fun pickerTypes(): Array<String> = arrayOf("*/*") // s168所有文件可选
 
     fun isImage(mime: String): Boolean = mime.startsWith("image/")
     fun isVideo(mime: String): Boolean = mime.startsWith("video/")
-    fun allowed(mime: String): Boolean =
-        isImage(mime) || isVideo(mime) || mime.startsWith("audio/") || mime in DOC_MIMES
+    fun allowed(mime: String): Boolean = true // s168所有文件真附件上传,网页拒收当场明说
 
     /** null = 放行；不然是当场说给用户听的那句话。 */
     fun rejectReason(name: String, mime: String, bytes: Long): String? {
-        if (!allowed(mime))
-            return "「$name」这种文件（$mime）我先不发。现在放行图片、视频、音频和常见文档" +
-                "（PDF、Word、Excel、PPT、文本、zip），别的等你定了再开。"
         if (bytes <= 0) return "「$name」读出来是空的，我没发。"
-        val cap = if (isVideo(mime)) MAX_VIDEO_BYTES else MAX_BYTES
+        val cap = if (isVideo(mime)) MAX_VIDEO_BYTES else 32L * 1024 * 1024
         if (bytes > cap && !(isImage(mime) && bytes <= MAX_IMAGE_RECOMPRESS_BYTES))
             return "「$name」有 " + humanBytes(bytes) + "，超过我定的 " +
                 humanBytes(cap) + " 上限（文件要过页面那座桥，再大容易发到一半死掉）。" +

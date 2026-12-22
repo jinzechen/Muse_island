@@ -77,7 +77,13 @@ object SendQueue {
         val canRetry: Boolean,        // 未知/卡住：重发（未知的重发会先对账）
         val canSkip: Boolean,         // 只有卡住的能跳过
         val canDelete: Boolean,
-        val canClearAttachment: Boolean = false  // 输入区附件堵着：一键清理出口
+        val canClearAttachment: Boolean = false,  // 输入区附件堵着：一键清理出口
+        val videoFile: File? = null,   // s168视频卡:落盘视频本体,点卡播放
+        val durationMs: Long = 0L,
+        val attachBytes: Long = 0L,
+        val isVideo: Boolean = false,
+        val attachMime: String = "",
+        val origName: String = ""
     )
 
     /** 页面此刻的实情，WebCapsule 提供。队列不直接碰 WebView。 */
@@ -134,7 +140,9 @@ object SendQueue {
         var attachBytes: Long = 0L,
         var attachHash: String = "",
         var attachBlobs: JSONArray = JSONArray(),
-        var origName: String = ""
+        var origName: String = "",
+        var thumbName: String = "",    // s168视频海报缩略图
+        var durationMs: Long = 0L
     )
 
     private val lock = Any()
@@ -273,10 +281,11 @@ object SendQueue {
      * 它是几点的画面，不然助手会当成现在的屏幕。
      */
     fun enqueueAnalysis(bitmap: Bitmap?, crop: Rect?, shotAt: Long,
-                        treeText: String, treeNodes: Int, cb: (Bubble?) -> Unit) {
+                        treeText: String, treeNodes: Int, png: Boolean = false,
+                        cb: (Bubble?) -> Unit) {
         val clickedAt = System.currentTimeMillis()
         io.execute {
-            val jpeg = if (bitmap != null) try { jpegOf(bitmap, crop) }
+            val jpeg = if (bitmap != null) try { jpegOf(bitmap, crop, png) }
                 catch (e: Exception) { null } else null
             val what = if (crop != null) "我圈出来的这一块" else "我现在这个窗口"
             val ageS = if (shotAt > 0) (clickedAt - shotAt) / 1000 else -1
@@ -296,16 +305,16 @@ object SendQueue {
                     "分析" + what, sb.toString(), "", if (jpeg != null) shotAt else 0L)
                 if (e == null) null else {
                     if (jpeg != null) {
-                        val name = "img-" + e.id + ".jpg"
+                        val name = "img-" + e.id + if (png) ".png" else ".jpg"
                         val ok = try {
                             FileOutputStream(File(dir, name)).use { it.write(jpeg); it.fd.sync() }
                             true
                         } catch (ex: Exception) { false }
                         if (ok) {
                             e.imageName = name; e.imgState = ImgState.WAITING
-                            e.origName = if (crop != null) "crop.jpg" else "window.jpg"
+                            e.origName = if (crop != null) (if (png) "crop.png" else "crop.jpg") else "window.jpg"
                             e.attachName = FilePolicy.wireName(e.id, e.origName)
-                            e.attachMime = "image/jpeg"; e.attachBytes = jpeg.size.toLong()
+                            e.attachMime = if (png) "image/png" else "image/jpeg"; e.attachBytes = jpeg.size.toLong()
                             e.attachHash = sha256(jpeg)
                             persistLocked()
                         }
@@ -434,8 +443,47 @@ object SendQueue {
             }
         }
         if (b == null) return "「$name」没存上盘，没发出去。你再选一次试试。"
+        if (FilePolicy.isVideo(outMime)) makeVideoThumb(b.id)
         notifyChanged(); kick("enqueue-file")
         return if (note.isNotEmpty()) note + "已经进发送队列了。" else null
+    }
+
+    /** s168视频海报:官方MediaMetadataRetriever抽1秒帧+时长,落盘给对话框视频卡。 */
+    private fun makeVideoThumb(id: String) {
+        try {
+            val src = synchronized(lock) {
+                entries.firstOrNull { it.id == id }?.let { File(dir, it.imageName) }
+            } ?: return
+            val mmr = android.media.MediaMetadataRetriever()
+            mmr.setDataSource(src.absolutePath)
+            val dur = mmr.extractMetadata(
+                android.media.MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L
+            val frame = mmr.getFrameAtTime(1_000_000,
+                android.media.MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                ?: mmr.getFrameAtTime(0, android.media.MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+            mmr.release()
+            var thumb = ""
+            if (frame != null) {
+                val scale = minOf(1f, 720f / maxOf(frame.width, 1))
+                val small = if (scale < 1f) Bitmap.createScaledBitmap(frame,
+                    (frame.width * scale).toInt().coerceAtLeast(1),
+                    (frame.height * scale).toInt().coerceAtLeast(1), true) else frame
+                thumb = "thumb-$id.jpg"
+                FileOutputStream(File(dir, thumb)).use {
+                    small.compress(Bitmap.CompressFormat.JPEG, 82, it); it.fd.sync()
+                }
+            }
+            synchronized(lock) {
+                entries.firstOrNull { it.id == id }?.let {
+                    it.thumbName = thumb; it.durationMs = dur; persistLocked()
+                }
+            }
+            RunLog.i("上传", "视频海报卡做好了 | act=" + id + " 时长ms=" + dur +
+                " 海报=" + thumb.isNotEmpty())
+        } catch (e: Exception) {
+            RunLog.w("上传", "视频海报抽帧失败,卡片占位显示 | act=" + id + " " +
+                e.javaClass.simpleName)
+        }
     }
 
     private fun sha256(data: ByteArray): String = try {
@@ -1157,10 +1205,18 @@ object SendQueue {
         return Bubble(
             id = e.id, source = e.source, display = e.display, state = e.state,
             reason = e.reason, human = human, createdAt = e.createdAt, shotAt = e.shotAt,
-            // 缩略图只给图：截图和图片文件进对话流，文档靠名字和大小说话
-            imageFile = if (e.imageName.isEmpty() ||
-                (e.attachMime.isNotEmpty() && !FilePolicy.isImage(e.attachMime))) null
-                else File(dir, e.imageName),
+            // s168视频卡:海报缩略图进对话流;图照旧,文档靠名字大小
+            imageFile = when {
+                e.thumbName.isNotEmpty() -> File(dir, e.thumbName)
+                e.imageName.isEmpty() ||
+                    (e.attachMime.isNotEmpty() && !FilePolicy.isImage(e.attachMime)) -> null
+                else -> File(dir, e.imageName)
+            },
+            videoFile = if (FilePolicy.isVideo(e.attachMime) && e.imageName.isNotEmpty())
+                File(dir, e.imageName) else null,
+            durationMs = e.durationMs, attachBytes = e.attachBytes,
+            isVideo = FilePolicy.isVideo(e.attachMime),
+            attachMime = e.attachMime, origName = e.origName,
             imgState = e.imgState, attempts = e.attempts,
             canRetry = e.state == State.UNKNOWN || e.state == State.STUCK,
             canSkip = e.state == State.STUCK && !e.skipped,
@@ -1248,7 +1304,8 @@ object SendQueue {
                     .put("skipped", e.skipped).put("waitHits", e.waitHits)
                     .put("attachName", e.attachName).put("attachMime", e.attachMime)
                     .put("attachBytes", e.attachBytes).put("attachHash", e.attachHash)
-                    .put("attachBlobs", e.attachBlobs).put("origName", e.origName))
+                    .put("attachBlobs", e.attachBlobs).put("origName", e.origName)
+                    .put("thumbName", e.thumbName).put("durationMs", e.durationMs))
             }
             root.put("entries", arr)
             root.put("attachJournal", JSONArray(attachJournal))
@@ -1289,6 +1346,7 @@ object SendQueue {
                 e.attachBytes = o.optLong("attachBytes"); e.attachHash = o.optString("attachHash")
                 e.attachBlobs = o.optJSONArray("attachBlobs") ?: JSONArray()
                 e.origName = o.optString("origName")
+                e.thumbName = o.optString("thumbName"); e.durationMs = o.optLong("durationMs")
                 // 图文件没了就别假装还有：带图条目降成卡住，让用户决定
                 if (e.imageName.isNotEmpty() && !File(dir, e.imageName).exists() &&
                     e.state != State.DELIVERED) {
@@ -1318,7 +1376,7 @@ object SendQueue {
             .take(4).joinToString("") { "%02x".format(it) }
     } catch (e: Exception) { "-" }
 
-    private fun jpegOf(bmp: Bitmap, crop: Rect?): ByteArray {
+    private fun jpegOf(bmp: Bitmap, crop: Rect?, png: Boolean = false): ByteArray {
         var src = bmp
         // s161异形蒙版图已是crop尺寸,不二次裁
         if (crop != null && !(bmp.width == crop.width() && bmp.height == crop.height())) {
@@ -1331,7 +1389,7 @@ object SendQueue {
             src = Bitmap.createScaledBitmap(src, 1080, nh, true)
         }
         val out = ByteArrayOutputStream()
-        src.compress(Bitmap.CompressFormat.JPEG, 82, out)
+        src.compress(if (png) Bitmap.CompressFormat.PNG else Bitmap.CompressFormat.JPEG, 82, out)
         return out.toByteArray()
     }
 }

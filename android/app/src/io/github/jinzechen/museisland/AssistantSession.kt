@@ -774,6 +774,7 @@ class AssistantSession(ctx: Context) : VoiceInteractionSession(ctx) {
             // v50 气泡签名去抖:id+状态+人话+正文+图+动作没变,整条跳过
             val sig = b.state.name + "|" + b.human + "|" + b.display + "|" +
                 (b.imageFile?.absolutePath ?: "") + "/" + (b.imageFile?.length() ?: 0) +
+                "/" + b.durationMs + "/" + b.attachBytes +
                 "|" + b.canRetry + b.canSkip + b.canDelete + b.canClearAttachment
             if (queueSig[b.id] == sig && p.chat.hasEntry(b.id)) {
                 if (b.state == SendQueue.State.DELIVERED && deliveredSeen.add(b.id))
@@ -782,7 +783,12 @@ class AssistantSession(ctx: Context) : VoiceInteractionSession(ctx) {
             }
             queueSig[b.id] = sig
             p.chat.addUser(b.id, b.display)
-            p.chat.setQueueImage(b.id, b.imageFile)   // 截到什么就展示什么
+            if (b.isVideo) p.chat.setQueueVideo(b.id, b.imageFile, b.videoFile,
+                b.durationMs, b.attachBytes)
+            else if (b.attachMime.isNotEmpty() && !FilePolicy.isImage(b.attachMime))
+                p.chat.setQueueFileCard(b.id, b.origName.ifEmpty { b.display },
+                    b.attachMime, b.attachBytes)
+            else p.chat.setQueueImage(b.id, b.imageFile)   // 截到什么就展示什么
             p.chat.markQueue(b.id, b.human)   // 人话原样，状态挂图上或图下
             val acts = ArrayList<Pair<String, () -> Unit>>()
             if (b.canRetry) acts.add((if (b.state == SendQueue.State.UNKNOWN)
@@ -901,13 +907,15 @@ class AssistantSession(ctx: Context) : VoiceInteractionSession(ctx) {
 
     private fun enqueueAnalysis(cap: AssistCapture.Capture, crop: Rect?,
                                 bitmap: android.graphics.Bitmap = cap.bitmap,
-                                note: String = "") {
+                                note: String = "",
+                                polygon: List<android.graphics.PointF> = emptyList()) {
         RunLog.i("分析", "分析进队列前 | 圈选=" + (crop != null) +
             " 截图年龄=" + (System.currentTimeMillis() - cap.at) + "ms 应用=" + cap.pkg +
             " 控件文字=" + cap.nodes.size + "条" +
             (if (cap.treeDropped.isNotEmpty()) " 树丢了（" + cap.treeDropped + "）" else " 同帧同刻"))
-        SendQueue.enqueueAnalysis(bitmap, crop, cap.at, note + cap.treeText(crop),
-            cap.nodes.size) { b ->
+        SendQueue.enqueueAnalysis(bitmap, crop, cap.at,
+            note + cap.treeText(crop, polygon = polygon),
+            cap.nodes.size, png = polygon.size >= 3) { b ->
             if (b == null) addMsg("分析请求没存上盘，没发出去。你再点一次试试。")
         }
     }
@@ -991,12 +999,11 @@ class AssistantSession(ctx: Context) : VoiceInteractionSession(ctx) {
             }
             override fun cropAnalyze(frame: AssistCapture.Capture, crop: Rect,
                                      polygon: List<android.graphics.PointF>) {
-                // s161异形圈选:按多边形蒙版裁,圈外深灰+描边,模型只看圈内
+                // s168严格只取圈内:透明底蒙版,不填灰不描边,圈外不算内容
                 val bmp = if (polygon.size >= 3) try {
                     val out = android.graphics.Bitmap.createBitmap(
                         crop.width(), crop.height(), android.graphics.Bitmap.Config.ARGB_8888)
                     val cv = android.graphics.Canvas(out)
-                    cv.drawColor(0xFF2A2A2E.toInt())
                     val path = android.graphics.Path()
                     polygon.forEachIndexed { i, pt ->
                         val x = pt.x - crop.left; val y = pt.y - crop.top
@@ -1006,15 +1013,10 @@ class AssistantSession(ctx: Context) : VoiceInteractionSession(ctx) {
                     cv.save(); cv.clipPath(path)
                     cv.drawBitmap(frame.bitmap, -crop.left.toFloat(), -crop.top.toFloat(), null)
                     cv.restore()
-                    cv.drawPath(path, android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
-                        style = android.graphics.Paint.Style.STROKE
-                        strokeWidth = 3f * context.resources.displayMetrics.density
-                        color = 0xFFFFD60A.toInt()
-                    })
                     out
                 } catch (e: Exception) { frame.bitmap } else frame.bitmap
                 // 蒙版图已是裁好的,enqueueAnalysis不再按crop二次裁
-                enqueueAnalysis(frame, crop, bmp)
+                enqueueAnalysis(frame, crop, bmp, polygon = polygon)
             }
             override fun cropTell(msg: String) { addMsg(msg) }
         })

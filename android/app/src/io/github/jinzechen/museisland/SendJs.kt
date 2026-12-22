@@ -146,6 +146,11 @@ window.__miMsgImg=function(el){
    var k=src.indexOf('blob:')===0?'blob':src.indexOf('data:')===0?'data':
     src.indexOf('https:')===0?'https':src?'other':'none';
    kinds[k]=(kinds[k]||0)+1;
+  var vids=s.querySelectorAll('video');
+  for(var vi=0;vi<vids.length;vi++){var vd=vids[vi];
+   var vr=vd.getBoundingClientRect();
+   if(vr.width>0&&vr.width<28&&vr.height<28)continue;
+   n++;if((vd.videoWidth||0)>nw)nw=vd.videoWidth||0;kinds['video']=(kinds['video']||0)+1;}
   }});
  return {n:n,nw:nw,kinds:Object.keys(kinds).join('+')};};
 // ---- 附件认领(第3段)。旧闸门只数个数不看是谁的,s2 自己留下的残留把 s3
@@ -241,14 +246,14 @@ function __ackArm(){
 window.__miPendingArm=__ackArm;
 function __ackReport(id,o){try{window.IslandBridge.sendAck(id,JSON.stringify(o));}catch(e){}}
 function __ackAttachInMsg(el,p){
+ // s168文件名在正文里恒命中,不算附件证据;只认唯一attachName/附件元素/video
  var t=el.textContent||'';
  if(p.attachName&&t.indexOf(p.attachName)>=0)return true;
- if(p.origName&&t.indexOf(p.origName)>=0)return true;
+ if(el.querySelector('video'))return true;
  var els=el.querySelectorAll('a[href],button,[data-testid*="attachment" i],[class*="attachment" i],[data-testid*="file" i]');
  for(var i=0;i<els.length;i++){
   var lab=(els[i].getAttribute('aria-label')||'')+' '+(els[i].textContent||'');
   if(p.attachName&&lab.indexOf(p.attachName)>=0)return true;
-  if(p.origName&&lab.indexOf(p.origName)>=0)return true;
  }
  return false;
 }

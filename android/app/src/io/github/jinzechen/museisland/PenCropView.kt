@@ -27,6 +27,9 @@ import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.TextView
 import kotlin.math.abs
+import kotlin.math.atan2
+import kotlin.math.ceil
+import kotlin.math.floor
 import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.min
@@ -208,13 +211,13 @@ class PenCropView(ctx: Context, private val frame: AssistCapture.Capture) : View
     }
 
     private fun selectionPath(sel: Selection): Path {
-        if (!sel.pointSelect) return strokePath(close = true)
-        // 点选画一颗笔圈的椭圆，不画矩形框（用户否的就是框）
-        val r = sel.cropInBitmap
-        return Path().apply {
-            addOval(RectF(r.left.toFloat(), r.top.toFloat(), r.right.toFloat(), r.bottom.toFloat()),
-                Path.Direction.CW)
+        if (sel.polygon.size >= 3) return Path().apply {
+            sel.polygon.forEachIndexed { i, pt ->
+                if (i == 0) moveTo(pt.x, pt.y) else lineTo(pt.x, pt.y)
+            }
+            close()
         }
+        return strokePath(close = true)
     }
 
     // ---- 触摸：一根手指一支笔，第二根手指不接管（双指缩放是第二步，先别把手势写复杂） ----
@@ -260,7 +263,10 @@ class PenCropView(ctx: Context, private val frame: AssistCapture.Capture) : View
                     return true
                 }
                 selection = finalizeSelection()
-                performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
+                // 没围住给明确反馈(HIG feedback),笔迹留场重画
+                performHapticFeedback(if (selection == null &&
+                    android.os.Build.VERSION.SDK_INT >= 30)
+                    HapticFeedbackConstants.REJECT else HapticFeedbackConstants.VIRTUAL_KEY)
                 invalidate(); onStrokeEnd?.invoke(selection)
             }
             MotionEvent.ACTION_CANCEL -> {
@@ -287,49 +293,71 @@ class PenCropView(ctx: Context, private val frame: AssistCapture.Capture) : View
         var l = Float.MAX_VALUE; var t = Float.MAX_VALUE
         var r = -Float.MAX_VALUE; var b = -Float.MAX_VALUE
         for (p in pts) { l = min(l, p.x); t = min(t, p.y); r = max(r, p.x); b = max(b, p.y) }
-        val gap = hypot(pts.first().x - pts.last().x, pts.first().y - pts.last().y)
-        val closed = pts.size >= 10 && gap <= max(28f * d, min(r - l, b - t) * 0.35f)
-        // s160画太小当点选,识别圈收小:半宽88->56dp
+        // s168点选:圆多边形同走蒙版,只取圈内
         if (r - l < 24f * d && b - t < 24f * d) {
-            val cx = (l + r) / 2f; val cy = (t + b) / 2f
+            var cx = (l + r) / 2f; var cy = (t + b) / 2f
             val half = 56f * d
-            val rect = clampShift(Rect((cx - half).toInt(), (cy - half).toInt(),
-                (cx + half).toInt(), (cy + half).toInt()))
-            return Selection(rect, pointSelect = true, closed = false, strokePoints = pts.size)
+            cx = cx.coerceIn(half, max(half, bmp.width - half))
+            cy = cy.coerceIn(half, max(half, bmp.height - half))
+            val poly = (0 until 24).map { i ->
+                val a = i * Math.PI * 2 / 24
+                PointF(cx + (half * kotlin.math.cos(a)).toFloat(),
+                    cy + (half * kotlin.math.sin(a)).toFloat())
+            }
+            val rect = Rect(floor(cx - half).toInt(), floor(cy - half).toInt(),
+                ceil(cx + half).toInt(), ceil(cy + half).toInt())
+            rect.intersect(0, 0, bmp.width, bmp.height)
+            return Selection(rect, pointSelect = true, closed = false,
+                strokePoints = pts.size, polygon = poly)
         }
-        // s160收紧触发:须真围住一块(异形凹形可过,弧线/直线/误触不过),
-        // 不达标不传,留在圈选重画
-        var pathLen = 0f; var area2 = 0f
-        for (i in pts.indices) {
-            val a = pts[i]; val c = pts[(i + 1) % pts.size]
+        // s168一圈触发:绕质心累计扫掠角判真围住,首尾不严合自动补全弦。
+        // 旧门槛首尾距一票否决,日志7笔面积比0.63-0.92全被拒,须画两圈。
+        val cx = pts.map { it.x }.average().toFloat()
+        val cy = pts.map { it.y }.average().toFloat()
+        var sweep = 0.0; var pathLen = 0f; var cut = pts.size
+        var prevA = atan2((pts[0].y - cy).toDouble(), (pts[0].x - cx).toDouble())
+        for (i in 1 until pts.size) {
+            val a = atan2((pts[i].y - cy).toDouble(), (pts[i].x - cx).toDouble())
+            var da = a - prevA
+            while (da > Math.PI) da -= 2 * Math.PI
+            while (da < -Math.PI) da += 2 * Math.PI
+            sweep += da; prevA = a
+            pathLen += hypot(pts[i].x - pts[i - 1].x, pts[i].y - pts[i - 1].y)
+            if (cut == pts.size && abs(sweep) >= 2 * Math.PI) cut = i + 1 // 双圈截第一圈
+        }
+        val poly = ArrayList(pts.subList(0, cut))
+        var pl = Float.MAX_VALUE; var pt = Float.MAX_VALUE
+        var pr = -Float.MAX_VALUE; var pb = -Float.MAX_VALUE
+        for (p in poly) { pl = min(pl, p.x); pt = min(pt, p.y); pr = max(pr, p.x); pb = max(pb, p.y) }
+        var area2 = 0f
+        for (i in poly.indices) {
+            val a = poly[i]; val c = poly[(i + 1) % poly.size]
             area2 += a.x * c.y - c.x * a.y
-            if (i > 0) pathLen += hypot(a.x - pts[i - 1].x, a.y - pts[i - 1].y)
         }
         val polyArea = abs(area2) / 2f
-        val boxArea = (r - l) * (b - t)
-        if (!closed || pathLen < 90f * d || r - l < 28f * d || b - t < 28f * d ||
-            boxArea <= 0f || polyArea < boxArea * 0.15f) {
-            RunLog.i("笔圈", "这一笔没围住,不传重画 点=" + pts.size +
-                " 路程dp=" + (pathLen / d).toInt() + " 框dp=" + ((r - l) / d).toInt() +
-                "x" + ((b - t) / d).toInt() + " 首尾距dp=" + (gap / d).toInt() +
+        val boxArea = (pr - pl) * (pb - pt)
+        val gap = hypot(poly.first().x - poly.last().x, poly.first().y - poly.last().y)
+        val sweepDeg = (abs(sweep) * 180 / Math.PI).toInt()
+        val enclosed = sweepDeg >= 230 ||
+            gap <= max(40f * d, min(pr - pl, pb - pt) * 0.5f)
+        if (poly.size < 8 || !enclosed || pathLen < 80f * d ||
+            pr - pl < 24f * d || pb - pt < 24f * d ||
+            boxArea <= 0f || polyArea < boxArea * 0.12f) {
+            RunLog.i("笔圈", "这一笔没围住,不传重画 点=" + poly.size +
+                " 扫掠=" + sweepDeg + "度 路程dp=" + (pathLen / d).toInt() +
+                " 框dp=" + ((pr - pl) / d).toInt() + "x" + ((pb - pt) / d).toInt() +
+                " 首尾距dp=" + (gap / d).toInt() +
                 " 面积比=" + if (boxArea > 0) String.format("%.2f", polyArea / boxArea) else "-")
             return null
         }
-        // 包围盒外扩 8dp(识别圈收小);薄边补到至少 48dp
-        val pad = 8f * d
-        var rect = RectF(l - pad, t - pad, r + pad, b + pad)
-        val minSide = 48f * d
-        if (rect.width() < minSide) {
-            val cx = rect.centerX(); rect.left = cx - minSide / 2; rect.right = cx + minSide / 2
-        }
-        if (rect.height() < minSide) {
-            val cy = rect.centerY(); rect.top = cy - minSide / 2; rect.bottom = cy + minSide / 2
-        }
-        val out = Rect(rect.left.toInt(), rect.top.toInt(), rect.right.toInt(), rect.bottom.toInt())
+        // s168严格只取圈内:紧包围盒零外扩零补边,圈外透明不算内容
+        val out = Rect(floor(pl).toInt(), floor(pt).toInt(), ceil(pr).toInt(), ceil(pb).toInt())
         if (!out.intersect(0, 0, bmp.width, bmp.height) || out.width() <= 8 || out.height() <= 8)
             return null
-        return Selection(out, pointSelect = false, closed = closed, strokePoints = pts.size,
-            polygon = ArrayList(pts))
+        RunLog.i("笔圈", "一圈触发 扫掠=" + sweepDeg + "度 首尾距dp=" + (gap / d).toInt() +
+            " 截断点=" + cut + "/" + pts.size + " 框=" + out)
+        return Selection(out, pointSelect = false, closed = true,
+            strokePoints = poly.size, polygon = poly)
     }
 
     /** 贴边点选时整圈往屏里挪，不把圈压扁。 */
