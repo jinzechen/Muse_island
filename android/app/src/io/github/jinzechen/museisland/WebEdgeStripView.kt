@@ -47,6 +47,19 @@ class WebEdgeStripView(
                 RunLog.i("按钮", "原生边缘带 DOWN " + side + " x=" + (e.rawX / d).toInt() + "dp")
             }
             MotionEvent.ACTION_MOVE -> {
+                if (claimed) { // s68 跟手段
+                    val dx = (e.rawX - downX) / d; val dy = (e.rawY - downY) / d
+                    WebCapsule.get(context).predictiveProgress(
+                        if (side == EdgeGestures.Swipe.LEFT_IN) 1 else
+                        if (side == EdgeGestures.Swipe.RIGHT_IN) -1 else 0,
+                        when (side) {
+                            EdgeGestures.Swipe.LEFT_IN -> dx
+                            EdgeGestures.Swipe.RIGHT_IN -> -dx
+                            EdgeGestures.Swipe.BOTTOM_IN -> -dy
+                            EdgeGestures.Swipe.TOP_IN -> dy
+                        })
+                    return true
+                }
                 if (streaming) { onStream?.invoke(e.actionMasked, e.rawX, e.rawY); return true }
                 // 长按选字：按住 >450ms 且没挪出 12dp，整串转交网页，
                 // 先补一记 DOWN 让网页从长按点起选，之后 MOVE/UP 原样转发
@@ -75,7 +88,11 @@ class WebEdgeStripView(
                         claimed = true
                         RunLog.i("按钮", "原生边缘带跨轴滑成立 " + side +
                             " 位移=(" + dx.toInt() + "," + dy.toInt() + ")dp → 回长按页")
-                        onClaim()
+                        // s68:锁定后跟手，松手过线才 onClaim（见 UP）
+                        WebCapsule.get(context).predictiveProgress(
+                            if (side == EdgeGestures.Swipe.LEFT_IN) 1 else
+                            if (side == EdgeGestures.Swipe.RIGHT_IN) -1 else 0,
+                            kotlin.math.abs(dx))
                     }
                 }
                 if (!claimed && !rejected) {
@@ -85,7 +102,11 @@ class WebEdgeStripView(
                             RunLog.i("按钮", "原生边缘带朝里滑成立 " + side +
                                 " 朝里=" + kotlin.math.abs((e.rawX - downX) / d).toInt() +
                                 "dp → 回长按页")
-                            onClaim()
+                            // s68:锁定后跟手，松手过线才 onClaim（见 UP）
+                            WebCapsule.get(context).predictiveProgress(
+                                if (side == EdgeGestures.Swipe.LEFT_IN) 1 else
+                                if (side == EdgeGestures.Swipe.RIGHT_IN) -1 else 0,
+                                kotlin.math.abs((e.rawX - downX) / d))
                         }
                         EdgeGestures.Verdict.REJECT -> rejected = true
                         EdgeGestures.Verdict.PENDING -> {}
@@ -93,6 +114,24 @@ class WebEdgeStripView(
                 }
             }
             MotionEvent.ACTION_UP -> {
+                if (claimed) { // s68 松手判定：过线提交动画，未过回弹
+                    claimed = false
+                    val dx = (e.rawX - downX) / d; val dy = (e.rawY - downY) / d
+                    val inward = when (side) {
+                        EdgeGestures.Swipe.LEFT_IN -> dx
+                        EdgeGestures.Swipe.RIGHT_IN -> -dx
+                        EdgeGestures.Swipe.BOTTOM_IN -> -dy
+                        EdgeGestures.Swipe.TOP_IN -> dy
+                    }
+                    val vel = inward * 1000f / maxOf(1L, e.eventTime - downAt)
+                    if (PredictiveBack.commit(inward, vel)) {
+                        WebCapsule.get(context).predictiveCommit("边缘带 " + side)
+                    } else {
+                        RunLog.i("按钮", "预测返回取消回弹 边缘带 inward=" + inward.toInt() + "dp")
+                        WebCapsule.get(context).predictiveCancel()
+                    }
+                    return true
+                }
                 if (streaming) {
                     streaming = false
                     onStream?.invoke(MotionEvent.ACTION_UP, e.rawX, e.rawY)
@@ -108,7 +147,11 @@ class WebEdgeStripView(
                     if (EdgeGestures.judge(side, dx, dy) == EdgeGestures.Verdict.CLAIM) {
                         claimed = true
                         RunLog.i("按钮", "原生边缘带抬手补判成立 " + side + " → 回长按页")
-                        onClaim()
+                        // s68:锁定后跟手，松手过线才 onClaim（见 UP）
+                        WebCapsule.get(context).predictiveProgress(
+                            if (side == EdgeGestures.Swipe.LEFT_IN) 1 else
+                            if (side == EdgeGestures.Swipe.RIGHT_IN) -1 else 0,
+                            kotlin.math.abs(dx))
                     } else if (kotlin.math.abs(dx) < 10f && kotlin.math.abs(dy) < 10f &&
                         e.eventTime - downAt < 500) {
                         RunLog.i("按钮", "原生边缘带点按转发网页 " + side +
@@ -118,6 +161,8 @@ class WebEdgeStripView(
                 }
             }
             MotionEvent.ACTION_CANCEL -> {
+                if (claimed) { claimed = false
+                    WebCapsule.get(context).predictiveCancel() }
                 if (streaming) { streaming = false
                     onStream?.invoke(MotionEvent.ACTION_CANCEL, e.rawX, e.rawY) }
                 RunLog.i("按钮", "原生边缘带 CANCEL " + side + "（系统抢走这一串）")

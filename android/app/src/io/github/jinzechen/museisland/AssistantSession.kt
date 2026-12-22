@@ -114,6 +114,8 @@ class AssistantSession(ctx: Context) : VoiceInteractionSession(ctx) {
         val up0 = ime > dp(80)
         if (Surface.current == SurfaceState.PANEL) dock?.visibility = View.VISIBLE
         else if (web0) dock?.visibility = if (up0) View.INVISIBLE else View.VISIBLE
+        if (up0 && up0 == keyboardUpNow && lastAppliedIme > dp(80) &&
+            kotlin.math.abs(ime - lastAppliedIme) < dp(56)) return // s70候选条小抖冻结
         if (up0 && up0 == keyboardUpNow && !force && ime != lastAppliedIme) {
             // 候选条抖动去抖300ms,打字期间几何冻结防吞字
             imeSettle?.let { h.removeCallbacks(it) }
@@ -140,7 +142,7 @@ class AssistantSession(ctx: Context) : VoiceInteractionSession(ctx) {
             webEnergy?.visibility = View.INVISIBLE
             for (e in listOf(webEdgeLeft, webEdgeRight)) e?.let {
                 val lp = it.layoutParams as FrameLayout.LayoutParams
-                lp.bottomMargin = ime; it.layoutParams = lp
+                lp.bottomMargin = ime + dp(76); it.layoutParams = lp // s69 同上
             }
             val webInset = ime + dp(6)
             WebCapsule.get(ctx).setWebBottomInset(webInset)
@@ -401,6 +403,23 @@ class AssistantSession(ctx: Context) : VoiceInteractionSession(ctx) {
                 }
             }
         }
+        // s68:预测返回时底下长按页同步露出（0.96→1 缩放+渐显），
+        // 跟系统返回底页预览同理；progress=0 且在网页态收回隐身
+        WebCapsule.get(ctx).onPredictiveBack = { prog ->
+            h.post {
+                if (Surface.current == SurfaceState.WEB) {
+                    if (prog > 0f) {
+                        panel?.visibility = View.VISIBLE
+                        panel?.alpha = 0.4f + 0.6f * prog
+                        val sc = 0.96f + 0.04f * prog
+                        panel?.scaleX = sc; panel?.scaleY = sc
+                    } else {
+                        panel?.visibility = View.INVISIBLE
+                        panel?.alpha = 1f; panel?.scaleX = 1f; panel?.scaleY = 1f
+                    }
+                }
+            }
+        }
         installFocusWatch(root)
         p.applyInsets(0, 0, 0); d.applyInsets(0, 0)
         p.avatar.setClip(AvatarClip.IDLE)
@@ -435,9 +454,10 @@ class AssistantSession(ctx: Context) : VoiceInteractionSession(ctx) {
                 region.set(cropRegion)   // 圈选态只有笔迹，坞不在场也不吃触摸
             } else if (Surface.current == SurfaceState.WEB) {
                 // 网页态会话只剩坞吃触摸，岛和坞之间整块都归网页
-                dock?.let { region.set(it.boundsInParent()) }
-                webEdgeLeft?.let { region.union(android.graphics.Rect(it.left, it.top, it.right, it.bottom)) }
-                webEdgeRight?.let { region.union(android.graphics.Rect(it.left, it.top, it.right, it.bottom)) }
+                // s69:键盘起坞隐身但旧写法仍进触摸区，隐形坞正压键盘上沿/网页输入行抢触摸
+                dock?.let { if (it.visibility == View.VISIBLE) region.set(it.boundsInParent()) }
+                webEdgeLeft?.let { if (it.visibility == View.VISIBLE) region.union(android.graphics.Rect(it.left, it.top, it.right, it.bottom)) }
+                webEdgeRight?.let { if (it.visibility == View.VISIBLE) region.union(android.graphics.Rect(it.left, it.top, it.right, it.bottom)) }
                 // 上下带不进触摸区：上带压网页顶栏、下带压底部导航，
                 // 点按会被吃；竖向退出靠网页判定（底部边缘上滑）
             } else if (Surface.current != SurfaceState.PANEL) {

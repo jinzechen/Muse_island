@@ -65,6 +65,76 @@ class WebCapsule private constructor(c: Context) {
 
     /** 网页态边缘手势/返回键报到会话。方向映射在 EdgeGestures 一张表里。 */
     @Volatile var onWebGesture: ((EdgeGestures.Action) -> Unit)? = null
+    /** s68 预测返回进度 0..1 报会话：底下长按页同步露出（缩放/透明）。 */
+    @Volatile var onPredictiveBack: ((Float) -> Unit)? = null
+    private var predDir = 0 // 1=左缘朝右 -1=右缘朝左 0=底部朝上
+
+    private fun reducedMotion(): Boolean = try {
+        android.provider.Settings.Global.getFloat(ctx.contentResolver,
+            android.provider.Settings.Global.ANIMATOR_DURATION_SCALE, 1f) == 0f
+    } catch (ignored: Exception) { false }
+
+    /** 跟手段：网页卡跟手指位移+缩放+圆角+阴影，progress 报会话露底页。 */
+    fun predictiveProgress(dir: Int, inwardDp: Float) {
+        val wv = web ?: return; if (!borrowed) return
+        predDir = dir
+        val d = ctx.resources.displayMetrics.density
+        val widthDp = (if (cardW > 0) cardW else ctx.resources.displayMetrics.widthPixels) / d
+        val prog = PredictiveBack.progress(inwardDp, widthDp)
+        wv.animate().cancel()
+        if (dir == 0) { wv.translationY = -(inwardDp * 0.55f).coerceAtMost(110f) * d; wv.translationX = 0f }
+        else { wv.translationX = PredictiveBack.txDp(dir, inwardDp) * d; wv.translationY = 0f }
+        val sc = PredictiveBack.scale(prog); wv.scaleX = sc; wv.scaleY = sc
+        wv.elevation = PredictiveBack.elevationDp(prog) * d
+        val r = PredictiveBack.radiusDp(prog) * d
+        wv.outlineProvider = object : android.view.ViewOutlineProvider() {
+            override fun getOutline(v: android.view.View, o: android.graphics.Outline) {
+                o.setRoundRect(0, 0, v.width, v.height, r)
+            }
+        }
+        wv.clipToOutline = prog > 0f
+        onPredictiveBack?.invoke(prog)
+    }
+
+    /** 取消：233ms 回弹原位（AOSP cancel），底页同步收回。 */
+    fun predictiveCancel() {
+        val wv = web ?: return
+        onPredictiveBack?.invoke(0f)
+        if (reducedMotion()) { predictiveReset(); return }
+        wv.animate().translationX(0f).translationY(0f).scaleX(1f).scaleY(1f)
+            .setDuration(PredictiveBack.CANCEL_MS)
+            .setInterpolator(android.view.animation.DecelerateInterpolator())
+            .withEndAction { predictiveReset() }.start()
+    }
+
+    /** 提交：180ms 滑出收尾再真回长按页，不瞬间消失。 */
+    fun predictiveCommit(why: String) {
+        val wv = web ?: run { onWebGesture?.invoke(EdgeGestures.Action.BACK_TO_PANEL); return }
+        RunLog.i("按钮", "预测返回提交 " + why + " dir=" + predDir)
+        if (reducedMotion()) {
+            predictiveReset(); onPredictiveBack?.invoke(0f)
+            onWebGesture?.invoke(EdgeGestures.Action.BACK_TO_PANEL); return
+        }
+        val d = ctx.resources.displayMetrics.density
+        val tx = if (predDir == 0) 0f else predDir * 150f * d
+        val ty = if (predDir == 0) -150f * d else 0f
+        wv.animate().translationX(tx).translationY(ty).scaleX(0.92f).scaleY(0.92f)
+            .alpha(0.85f).setDuration(PredictiveBack.COMMIT_MS)
+            .setInterpolator(android.view.animation.AccelerateInterpolator())
+            .withEndAction {
+                onPredictiveBack?.invoke(0f)
+                onWebGesture?.invoke(EdgeGestures.Action.BACK_TO_PANEL)
+                predictiveReset()
+            }.start()
+    }
+
+    fun predictiveReset() {
+        val wv = web ?: return
+        wv.animate().cancel()
+        wv.translationX = 0f; wv.translationY = 0f
+        wv.scaleX = 1f; wv.scaleY = 1f; wv.alpha = 1f; wv.elevation = 0f
+        wv.clipToOutline = false
+    }
     /** 网页窗自己的 IME 内缩报到会话（会话窗让出焦点后 insets 可能只到网页窗）。 */
     @Volatile var onWebImeInset: ((Int) -> Unit)? = null
     // 上游 v39 键盘/复制：页面真状态（只记布尔，不记内容）。编辑框
@@ -864,6 +934,7 @@ class WebCapsule private constructor(c: Context) {
         p.gravity = Gravity.TOP or Gravity.START
         p.x = 0; p.y = top; p.alpha = 1f
         cardW = real.x; cardH = h
+        predictiveReset()
         wv.alpha = 1f; wv.visibility = View.VISIBLE; wv.layoutParams = p
         wm.updateViewLayout(wv, p)
         // exclusion 照样设，免费的：探针判断 HyperOS 大概率不认（左右边缘
@@ -909,8 +980,16 @@ class WebCapsule private constructor(c: Context) {
             val xDp = e.rawX / d; val yDp = e.rawY / d
             val widthDp = (if (cardW > 0) cardW else ctx.resources.displayMetrics.widthPixels) / d
             val topDp = 92f; val hDp = (if (cardH > 0) cardH else 0) / d
+            var predDirLocal = 1
             fun claim(why: String, dx: Float, dy: Float): Boolean {
-                state = 1
+                // s68:方向锁定≠立刻退出。先给网页补 CANCEL 接管触摸串，
+                // 之后跟手 predictiveProgress，松手过线才 predictiveCommit
+                state = 3
+                predDirLocal = when {
+                    why.contains("底部") -> 0
+                    dx > 0 -> 1
+                    else -> -1
+                }
                 sendingCancel = true
                 try {
                     val c = android.view.MotionEvent.obtain(e)
@@ -918,10 +997,11 @@ class WebCapsule private constructor(c: Context) {
                     wv.dispatchTouchEvent(c); c.recycle()
                 } catch (ignored: Exception) {}
                 sendingCancel = false
-                RunLog.i("按钮", "网页滑退出成立 " + why + " 起手=(" +
+                RunLog.i("按钮", "预测返回方向锁定 " + why + " 起手=(" +
                     (downX / d).toInt() + "," + (downY / d).toInt() + ")dp 位移=(" +
-                    dx.toInt() + "," + dy.toInt() + ")dp → 回长按页")
-                onWebGesture?.invoke(EdgeGestures.Action.BACK_TO_PANEL)
+                    dx.toInt() + "," + dy.toInt() + ")dp 跟手中")
+                predictiveProgress(predDirLocal,
+                    if (predDirLocal == 0) -dy else kotlin.math.abs(dx))
                 return true
             }
             fun judgeAll(dx: Float, dy: Float): String? {
@@ -963,7 +1043,13 @@ class WebCapsule private constructor(c: Context) {
                         longHeld = true; state = 2
                         RunLog.i("按钮", "网页长按选字起手，滑退判定让行")
                     }
-                    if (state != 0) state == 1
+                    if (state == 3) {
+                        val dx = (e.rawX - downX) / d; val dy = (e.rawY - downY) / d
+                        predictiveProgress(predDirLocal,
+                            if (predDirLocal == 0) -dy else
+                                if (predDirLocal > 0) dx else -dx)
+                        true
+                    } else if (state != 0) state == 1
                     else {
                         val dx = (e.rawX - downX) / d; val dy = (e.rawY - downY) / d
                         val why = judgeAll(dx, dy)
@@ -980,9 +1066,26 @@ class WebCapsule private constructor(c: Context) {
                         try { wv.requestFocus() } catch (ignored: Exception) {}
                         if (editableFocused) showKeyboard(wv, "点按编辑框")
                     }
+                    if (state == 3) {
+                        val inward = if (predDirLocal == 0) -dy else
+                            if (predDirLocal > 0) dx else -dx
+                        val dt = maxOf(1L, e.eventTime - downAt)
+                        val vel = inward * 1000f / dt
+                        if (PredictiveBack.commit(inward, vel))
+                            predictiveCommit("网页跟手 inward=" + inward.toInt() +
+                                "dp vel=" + vel.toInt())
+                        else { RunLog.i("按钮", "预测返回取消回弹 inward=" +
+                            inward.toInt() + "dp"); predictiveCancel() }
+                        state = 0; return@setOnTouchListener true
+                    }
                     if (state == 0) {
                         val why = judgeAll(dx, dy)
-                        if (why != null) claim(why + "·抬手补判", dx, dy)
+                        if (why != null) {
+                            // 快速一甩抬手补判：已过提交线直接提交动画
+                            claim(why + "·抬手补判", dx, dy)
+                            predictiveCommit(why + "·抬手补判"); state = 0
+                            return@setOnTouchListener true
+                        }
                     }
                     if (state != 1 && (kotlin.math.abs(dx) > 24f || kotlin.math.abs(dy) > 24f))
                         RunLog.i("按钮", "网页触摸 UP 未成立 起手=(" + (downX / d).toInt() +
@@ -991,6 +1094,7 @@ class WebCapsule private constructor(c: Context) {
                     val was = state == 1; state = 0; was
                 }
                 android.view.MotionEvent.ACTION_CANCEL -> {
+                    if (state == 3) predictiveCancel() // 系统抢走=取消回弹
                     RunLog.i("按钮", "网页触摸 CANCEL (" + xDp.toInt() + "," + yDp.toInt() +
                         ")dp（系统抢走）")
                     state = 0; false

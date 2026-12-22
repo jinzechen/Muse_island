@@ -256,7 +256,13 @@ class IslandPanel(ctx: Context, private val actions: PanelActions) : FrameLayout
             hint = "打字和助手说话"
             setHintTextColor(IslandColors.TEXT_TER)
             setTextColor(IslandColors.TEXT); textSize = 16.5f
-            isSingleLine = true; imeOptions = EditorInfo.IME_ACTION_SEND
+            // s70:单行横滚截字（帧证：长句左半截没了）。多行最多3行，
+            // 输入胶囊向上长高，字全露；发送仍走发送钮/IME send
+            isSingleLine = false; maxLines = 3; minLines = 1
+            imeOptions = EditorInfo.IME_ACTION_SEND or EditorInfo.IME_FLAG_NO_EXTRACT_UI
+            inputType = android.text.InputType.TYPE_CLASS_TEXT or
+                android.text.InputType.TYPE_TEXT_FLAG_MULTI_LINE or
+                android.text.InputType.TYPE_TEXT_FLAG_CAP_SENTENCES
             background = null
             setPadding(dp(12), dp(8), dp(8), dp(8))
             minHeight = dp(46)
@@ -267,13 +273,21 @@ class IslandPanel(ctx: Context, private val actions: PanelActions) : FrameLayout
                 if (id == EditorInfo.IME_ACTION_SEND) { submitInput(); true } else false
             }
         }
-        inputRow.addView(input, LinearLayout.LayoutParams(0, dp(48), 1f))
+        inputRow.addView(input, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
         val send = iconOnlyButton(ctx, "send", "发送", IslandColors.YELLOW, Color.BLACK, iconDp = 22, stroke = 0)
         send.setOnClickListener { pressFeedback(it, actions.onInteract); submitInput() }
         inputRow.addView(send, LinearLayout.LayoutParams(dp(46), dp(46)))
-        addView(inputRow, LayoutParams(LayoutParams.MATCH_PARENT, dp(PanelMetrics.INPUT_H_DP)).apply {
+        addView(inputRow, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
             gravity = Gravity.BOTTOM; leftMargin = dp(20); rightMargin = dp(20)
         })
+        inputRow.addOnLayoutChangeListener { _, _, top, _, bottom, _, oTop, _, oBottom ->
+            if (bottom - top != oBottom - oTop) { // 输入长高，对话让位同步
+                val clp = content.layoutParams as LayoutParams
+                val ilp = inputRow.layoutParams as LayoutParams
+                clp.bottomMargin = ilp.bottomMargin + (bottom - top) + dp(6)
+                content.layoutParams = clp
+            }
+        }
         layoutContent(keyboard = false, sheetBottomGap = dp(8))
     }
 

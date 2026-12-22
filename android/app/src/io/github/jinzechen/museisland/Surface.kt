@@ -241,3 +241,30 @@ object OfficialStatusPolicy {
     fun isFresh(text: String, at: Long, now: Long, inCall: Boolean): Boolean =
         display(text, at, now, inCall) != RESTING || (inCall && text.isNotBlank())
 }
+
+/**
+ * s68 预测返回（学 AOSP LauncherBackAnimationController：两段式——
+ * 跟手段 progress 驱动位移/缩放/圆角，提交后第二段收尾；取消
+ * 233ms 回弹。HyperOS 边缘返回同理：页面跟手指走、底下露出
+ * 上一页、松手过线才真退）。旧写法 18dp 一到整页瞬间消失，
+ * 跟手机系统动态特效不同步（用户 s68）。
+ * HIG gestures.md › Best practices：即时反馈、帮人预测结果；
+ * motion.md › Providing feedback：跟随手势、简短精确、可取消。
+ */
+object PredictiveBack {
+    const val COMMIT_DP = 72f       // 松手朝里过这个数才真退
+    const val FLING_DP_S = 700f     // 或甩速过这个数
+    const val CANCEL_MS = 233L      // AOSP 取消回弹时长
+    const val COMMIT_MS = 180L
+    /** progress 0..1：朝里位移占屏宽三成算满（系统跟手不是 1:1 硬拖）。 */
+    fun progress(inwardDp: Float, widthDp: Float): Float =
+        (inwardDp / (widthDp * 0.30f)).coerceIn(0f, 1f)
+    /** 跟手变换：位移阻尼 0.55、上限 110dp；缩放 1→0.90（官方 spec）；圆角 0→28dp。 */
+    fun txDp(dir: Int, inwardDp: Float): Float =
+        dir * (inwardDp * 0.55f).coerceAtMost(110f)
+    fun scale(progress: Float): Float = 1f - 0.10f * progress // 官方 motion spec: Exit Scale 100%→90%
+    fun radiusDp(progress: Float): Float = 28f * progress
+    fun elevationDp(progress: Float): Float = 24f * progress
+    fun commit(inwardDp: Float, velocityDpS: Float): Boolean =
+        inwardDp >= COMMIT_DP || velocityDpS >= FLING_DP_S
+}
