@@ -100,7 +100,15 @@ class ChatStreamView(ctx: Context) : FrameLayout(ctx) {
     }
 
     /** s144 网页端文件条目：名字/地址/大小，点按下载到 Download。 */
-    class WebFile(val name: String, val url: String, val size: String)
+    class WebFile(val name: String, val url: String, val size: String) {
+        // s192:网页卡名常无扩展名(只标MD类型),认名字/地址/大小行里的类型
+        val isMd: Boolean get() {
+            val n = name.lowercase(); val u = url.lowercase().substringBefore('?')
+            return n.endsWith(".md") || n.endsWith(".markdown") ||
+                u.endsWith(".md") || u.endsWith(".markdown") ||
+                Regex("(^|[^a-z])md([^a-z]|$)").containsMatchIn(size.lowercase())
+        }
+    }
 
     /**
      * s144 文件卡：网页消息里的文件在对话框里显示，整卡可点下载。
@@ -141,7 +149,7 @@ class ChatStreamView(ctx: Context) : FrameLayout(ctx) {
                 minimumHeight = dp(56)
                 isClickable = true
                 contentDescription = "文件 " + f.name + "，点按下载到 Download 文件夹"
-                setOnClickListener { if (f.name.endsWith(".md", true)) onPreview(f) else onDownload(f) }
+                setOnClickListener { if (f.isMd) onPreview(f) else onDownload(f) }
             }
             val btn = iconOnlyButton(context, "download",
                 "下载 " + f.name + " 到 Download 文件夹",

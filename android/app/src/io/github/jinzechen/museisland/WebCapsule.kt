@@ -662,7 +662,7 @@ class WebCapsule private constructor(c: Context) {
             val wv = web
             if (wv == null) { cb(null); return@post }
             val js = "(async()=>{try{var r=await fetch(" + org.json.JSONObject.quote(url) +
-                ",{credentials:'include'});var t=await r.text();return t.slice(0,524288);}catch(e){return '';}})()"
+                ",{credentials:'include'});if(!r.ok)return '';var ct=(r.headers.get('content-type')||'');if(/text.html/i.test(ct))return '';var t=await r.text();if(/^\\s*<!doctype html/i.test(t))return '';return t.slice(0,524288);}catch(e){return '';}})()"
             wv.evaluateJavascript(js) { v ->
                 val t = try { org.json.JSONArray("[" + (v ?: "null") + "]").optString(0) }
                     catch (e: Exception) { "" }
@@ -1012,9 +1012,8 @@ class WebCapsule private constructor(c: Context) {
         // 真机图:网页八成处就停,底下露出桌面,差的正是那两截)
         val real = android.graphics.Point(dm.widthPixels, dm.heightPixels)
         try {
-            if (android.os.Build.VERSION.SDK_INT >= 30) {
-                val b = wm.maximumWindowMetrics.bounds; real.set(b.width(), b.height())
-            } else @Suppress("DEPRECATION") wm.defaultDisplay.getRealSize(real)
+            // s187:maximumWindowMetrics少算导航栏截,键盘落下底部半截;用物理真屏
+            @Suppress("DEPRECATION") wm.defaultDisplay.getRealSize(real)
         } catch (ignored: Exception) {}
         val winH = (real.y - top).coerceAtLeast((160 * dm.density).toInt())
         val h = winH // 网页整块上移避键盘,高度不变

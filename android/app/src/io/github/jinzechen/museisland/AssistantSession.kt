@@ -192,14 +192,14 @@ class AssistantSession(ctx: Context) : VoiceInteractionSession(ctx) {
                 val lp = it.layoutParams as FrameLayout.LayoutParams
                 lp.bottomMargin = if (up) ime + dp(76) else dp(240); it.layoutParams = lp
             }
-            val webInset = PanelMetrics.bottomBase(context, ime, nav) + if (up) dp(16) else 0
+            val webInset = if (up) PanelMetrics.bottomBase(context, ime, nav) + dp(16) else maxOf(PanelMetrics.bottomBase(context, ime, nav), nav) // s191落下让导航栏
             WebCapsule.get(context).setWebSafeInsets(state.safeLeftPx, state.safeRightPx)
             WebCapsule.get(context).setWebBottomInset(webInset)
             updateBackdropBand(rootH, webInset)
         } else {
             dock?.visibility = if (up) View.GONE else View.VISIBLE
             webEnergy?.visibility = View.GONE
-            val webInset = PanelMetrics.bottomBase(context, ime, nav)
+            val webInset = maxOf(PanelMetrics.bottomBase(context, ime, nav), nav)
             WebCapsule.get(context).setWebSafeInsets(state.safeLeftPx, state.safeRightPx)
             WebCapsule.get(context).setWebBottomInset(webInset)
             updateBackdropBand(rootH, webInset)
@@ -1090,8 +1090,10 @@ class AssistantSession(ctx: Context) : VoiceInteractionSession(ctx) {
         val capId = IslandState.lastCaptionId
         if (capId.isNotEmpty() && capId != baselineCaptionId) {
             panel?.chat?.upsertCaption(capId, IslandState.lastCaptionText)
-            if (IslandState.lastCaptionFilesId == capId)
-                panel?.chat?.setCaptionFiles(capId, IslandState.lastCaptionFilesJson,
+            // s192:所有消息的文件卡都上屏,不只最后一条字幕那条
+            for ((fid, fjson) in synchronized(IslandState.captionFilesById) {
+                    LinkedHashMap(IslandState.captionFilesById) })
+                panel?.chat?.setCaptionFiles(fid, fjson,
                     { f -> WebCapsule.get(context).downloadFile(f.name, f.url) },
                     { f ->
                         addMsg("正在打开预览「" + f.name + "」…")

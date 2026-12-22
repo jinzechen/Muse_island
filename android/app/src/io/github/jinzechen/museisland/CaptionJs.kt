@@ -100,7 +100,12 @@ function __capFiles(el){var out=[],seen={};try{var as=el.querySelectorAll('a[hre
   seen[href]=1;var name=(dl||'').trim();
   if(!name){var t=(a.textContent||'').trim().replace(/\s+/g,' ');if(/\.[a-z0-9]{1,8}$/i.test(t)&&t.length<120)name=t;}
   if(!name){try{name=decodeURIComponent(path.split('/').pop()||'');}catch(e){name=path.split('/').pop()||'';}}
-  if(!name)name='download';var size='',p=a.parentElement;
+  if(!name)name='download';
+  // s192:卡名无扩展名时从卡面类型字(MD/PDF等)补扩展名,预览/下载才认得出
+  if(!/\.[a-z0-9]{1,8}$/i.test(name)){var card=(a.closest&&a.closest('a,button,div'))||a.parentElement;
+   var ct=card?(card.textContent||''):'';var em=ct.match(/\b(MD|PDF|DOCX?|XLSX?|PPTX?|TXT|CSV|JSON|ZIP|MP4|MOV|MP3|WAV|PNG|JPG|JPEG|GIF|WEBP|APK)\b/);
+   if(em)name=name+'.'+em[1].toLowerCase();}
+  var size='',p=a.parentElement;
   for(var d=0;d<3&&p;d++,p=p.parentElement){var m=(p.textContent||'').match(/(\d+(?:\.\d+)?\s*(?:B|KB|MB|GB))/i);if(m){size=m[1].replace(/\s+/g,'');break;}}
   out.push({name:name.slice(0,120),url:href,size:size});if(out.length>=12)break;}}catch(e){}return out;}
 window.__nlCapScan=function(){try{

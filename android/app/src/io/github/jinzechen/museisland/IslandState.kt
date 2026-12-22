@@ -140,6 +140,11 @@ class IslandState private constructor() {
         @JvmField @Volatile var lastCaptionId: String = ""
         @JvmField @Volatile var lastCaptionFilesId: String = "" // s144 网页文件清单
         @JvmField @Volatile var lastCaptionFilesJson: String = "[]"
+        // s192:文件清单按消息id存表,单槽会被后来的消息顶掉,md卡消失/点不动
+        @JvmField val captionFilesById = java.util.Collections.synchronizedMap(
+            object : LinkedHashMap<String, String>() {
+                override fun removeEldestEntry(e: MutableMap.MutableEntry<String, String>) = size > 20
+            })
 
         @JvmStatic
         fun postCaption(id: String, text: String, speaking: Boolean) {
@@ -153,6 +158,7 @@ class IslandState private constructor() {
         @JvmStatic
         fun postCaptionFiles(id: String, json: String) {
             lastCaptionFilesId = id; lastCaptionFilesJson = json
+            captionFilesById[id] = json
         }
 
         /** 通话结束恢复官网真实状态+帧。 */

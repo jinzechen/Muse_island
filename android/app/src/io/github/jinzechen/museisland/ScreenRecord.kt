@@ -14,6 +14,7 @@ import android.hardware.display.DisplayManager
 import android.hardware.display.VirtualDisplay
 import android.media.MediaRecorder
 import android.media.projection.MediaProjection
+import android.media.projection.MediaProjectionConfig
 import android.media.projection.MediaProjectionManager
 import android.net.Uri
 import android.os.Build
@@ -57,9 +58,13 @@ class ScreenRecordActivity : Activity() {
         if (savedInstanceState != null) return
         val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
         try {
-            @Suppress("DEPRECATION")
-            startActivityForResult(mpm.createScreenCaptureIntent(), 73)
-            RunLog.i("录屏", "系统授权弹窗已拉起")
+            // s190:整屏直录,去掉单应用/整屏选项;同意弹窗系统规矩仍在
+            val intent = if (Build.VERSION.SDK_INT >= 34)
+                mpm.createScreenCaptureIntent(
+                    MediaProjectionConfig.createConfigForDefaultDisplay())
+            else @Suppress("DEPRECATION") mpm.createScreenCaptureIntent()
+            @Suppress("DEPRECATION") startActivityForResult(intent, 73)
+            RunLog.i("录屏", "系统授权弹窗已拉起 整屏无选项=" + (Build.VERSION.SDK_INT >= 34))
         } catch (e: Exception) {
             ScreenRecordState.notice = "录屏授权没拉起来：" + e.javaClass.simpleName
             ScreenRecordState.changed(); finish()
