@@ -1,7 +1,10 @@
 package io.github.jinzechen.museisland
 
 import android.app.Service
+import android.content.BroadcastReceiver
+import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.os.Build
@@ -53,6 +56,7 @@ class ShellService : Service() {
     private val handler = Handler(Looper.getMainLooper())
     @Volatile private var paused = false
     @Volatile var heardVoiceAt = 0L
+    private var unlockReceiver: BroadcastReceiver? = null
 
     private val animTick = object : Runnable {
         override fun run() {
@@ -100,6 +104,17 @@ class ShellService : Service() {
                 recorder?.start(); RunLog.i("键盘", "键盘落下，持续录音恢复")
             }
         }
+        // v50 锁屏闸：解锁事件只恢复可唤醒/踢队列，绝不自动拉起会话
+        try {
+            val recv = object : BroadcastReceiver() {
+                override fun onReceive(c: Context?, i: Intent?) {
+                    RunLog.i("锁屏", "解锁了，锁屏闸恢复可唤醒，队列接着发")
+                    SendQueue.kick("user-present")
+                }
+            }
+            registerReceiver(recv, IntentFilter(Intent.ACTION_USER_PRESENT))
+            unlockReceiver = recv
+        } catch (e: Exception) { Log.w(TAG, "unlock receiver", e) }
         publish()
     }
 
@@ -130,6 +145,9 @@ class ShellService : Service() {
                 voice?.speak(result)
             }
             ACTION_WAKE -> {
+              if (LockGate.blocked(this, "ACTION_WAKE")) {
+                // 锁屏不进会话、不拨通话、不停守护录音去开麦；通话中锁屏也不强挂
+              } else {
                 RunLog.i("唤醒", "收到唤醒（电源键/岛），我停守护录音、把长按页拉起来" +
                     " | 通话中=" + IslandState.inCallNow)
                 recorder?.stop()
@@ -138,6 +156,7 @@ class ShellService : Service() {
                 IslandState.callPriorityAt = System.currentTimeMillis()
                 IslandState.postStatus(this, "听你说话", "助手在，听你说。", true)
                 if (!IslandVoiceInteractionService.showAssistant()) voice?.startCall("power-key-island")
+              }
             }
             else -> {
                 // 持续录音默认关:守护起来、开机、看门狗拉起都不许顺手开录音,
@@ -221,6 +240,8 @@ class ShellService : Service() {
     }
 
     override fun onDestroy() {
+        try { unlockReceiver?.let { unregisterReceiver(it) } } catch (ignored: Exception) {}
+        unlockReceiver = null
         RunLog.w("系统", "守护服务被销毁了，看门狗到点会把我拉回来")
         RunLog.flushSync()
         handler.removeCallbacks(statusTick)

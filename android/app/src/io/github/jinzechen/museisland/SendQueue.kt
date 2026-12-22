@@ -143,6 +143,7 @@ object SendQueue {
     private var dir: File? = null
     private var salt = ""
     @Volatile private var transport: Transport? = null
+    @Volatile private var appCtx: Context? = null
     private var inFlight: String? = null       // 正在注入或等回执的那条，一次只有一条
     private var inFlightClicked = false
     private var pasteTriedThisCall = false
@@ -166,6 +167,7 @@ object SendQueue {
     // ---------- 生命周期 ----------
 
     fun init(ctx: Context) {
+        appCtx = ctx.applicationContext
         synchronized(lock) {
             if (dir != null) return
             val d = File(ctx.applicationContext.filesDir, "sendqueue")
@@ -528,6 +530,8 @@ object SendQueue {
                 ?: return
             entries.firstOrNull { it.id == id } ?: return
         }
+        // v50 锁屏闸：锁着不发队列（通话中锁屏也不新发），解锁 USER_PRESENT 踢回来
+        appCtx?.let { if (LockGate.isLocked(it)) { setWait(head.id, "locked", false, log = true); return } }
         val page = t.pageState()
         val gate = when {
             !page.hasWeb -> "no-webview"
@@ -685,7 +689,14 @@ object SendQueue {
                 }
                 else -> {
                     e.attempts++; e.lastError = why; e.lastErrorAt = System.currentTimeMillis()
-                    if (e.attempts >= MAX_FAILURES) {
+                    if (why == "submit-not-cleared") {
+                        // v50 s97:点过+补过 Enter 框里还留着全文/附件 =
+                        // 没提交成功。明确转卡住明说(重发/跳过/删掉),
+                        // 不无限 wait;迟到回执来了 bridgeAck 仍翻已送达。
+                        e.state = State.STUCK; e.reason = why
+                        RunLog.w("送达", "点了发送又补了回车,输入框还没清,这条没发出去转卡住明说 | act=" + id +
+                            " steps=" + o.optString("steps"))
+                    } else if (e.attempts >= MAX_FAILURES) {
                         e.state = State.STUCK; e.reason = why
                         RunLog.w("送达", "这条卡住了，试了 " + e.attempts +
                             " 次，点开气泡能重发、跳过或删掉 | act=" + id + " 原因=" + why +
@@ -1072,6 +1083,7 @@ object SendQueue {
                 e.reason.isEmpty() -> "排队中"
                 // 卡住原因上屏，撞了几次也说清；后面的话不会陪着等
                 e.reason == "composer-has-draft" -> "等你发完输入框里的话，我再发这条"
+                e.reason == "locked" -> "锁屏中，先解锁我再发这条"
                 e.reason == "composer-has-attachment" || e.reason == "own-attachment-stuck" ->
                     "输入框里有附件挡着，点下面清理就能接着发"
                 else -> "排队中"
@@ -1113,6 +1125,7 @@ object SendQueue {
         reason == "chat-entry-no-composer" -> "点开了聊天入口，输入框还是没出来"
         reason == "paste-took-image-no-composer" -> "页面收了粘贴但没给发送钮"
         reason == "composer-has-draft" -> "官网输入框里有你没发的话，我没动它"
+        reason == "locked" -> "锁屏中，先解锁再发"
         reason == "composer-has-attachment" ->
             "官网输入区里挂着我认不出的附件（自己的残留我已经先认领过了），我没敢动它，你点下面的一键清理我就清掉接着发"
         reason == "own-attachment-stuck" ->
@@ -1127,6 +1140,7 @@ object SendQueue {
         reason == "insert-failed" || reason == "insert-unstable" -> "文字塞不进官网输入框"
         reason == "send-button-not-found" -> "输入框旁边没认出发送钮"
         reason == "send-button-disabled" -> "发送钮一直是灰的"
+        reason == "submit-not-cleared" -> "点了发送输入框还没清，没发出去"
         reason == "journal-failed" -> "发送前的记录没写上盘，我没敢点"
         reason.startsWith("inject") -> "注入脚本没跑完"
         reason == "err" -> "页面脚本出错"

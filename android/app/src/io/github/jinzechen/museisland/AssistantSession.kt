@@ -68,6 +68,9 @@ class AssistantSession(ctx: Context) : VoiceInteractionSession(ctx) {
     private var hideReason = "system"
     private val deliveredSeen = HashSet<String>()
     private val queueShown = HashSet<String>()
+    private val queueSig = HashMap<String, String>()
+    private var queueRenderDeferred = false
+    private var sessionKeyboardUp = false
 
     private val autoHide = Runnable {
         if (!IslandState.inCallNow && !IslandPhase.callIntent) {
@@ -112,8 +115,10 @@ class AssistantSession(ctx: Context) : VoiceInteractionSession(ctx) {
         val web0 = Surface.current == SurfaceState.WEB
         val ime = if (web0) maxOf(imeSessionPx, imeWebPx, ImeWatch.heightPx) else imeSessionPx
         val up0 = ime > dp(80)
-        if (Surface.current == SurfaceState.PANEL) dock?.visibility = View.VISIBLE
-        else if (web0) dock?.visibility = if (up0) View.INVISIBLE else View.VISIBLE
+        // v50 键盘让位:面板/网页两态键盘起坞整排 GONE,落下恢复
+        sessionKeyboardUp = up0
+        if (Surface.current == SurfaceState.PANEL || web0)
+            dock?.visibility = if (up0) View.GONE else View.VISIBLE
         if (up0 && up0 == keyboardUpNow && lastAppliedIme > dp(80) &&
             kotlin.math.abs(ime - lastAppliedIme) < dp(56)) return // s70候选条小抖冻结
         if (up0 && up0 == keyboardUpNow && !force && ime != lastAppliedIme) {
@@ -138,8 +143,8 @@ class AssistantSession(ctx: Context) : VoiceInteractionSession(ctx) {
             WebCapsule.get(ctx).micYieldForKeyboard(up)
         }
         if (web && up) {
-            dock?.visibility = View.INVISIBLE
-            webEnergy?.visibility = View.INVISIBLE
+            dock?.visibility = View.GONE
+            webEnergy?.visibility = View.GONE
             for (e in listOf(webEdgeLeft, webEdgeRight)) e?.let {
                 val lp = it.layoutParams as FrameLayout.LayoutParams
                 lp.bottomMargin = ime + dp(76); it.layoutParams = lp // s69 同上
@@ -149,8 +154,8 @@ class AssistantSession(ctx: Context) : VoiceInteractionSession(ctx) {
             // 底带只留上带：下沿收到键盘上沿上方，键盘区不画底
             updateBackdropBand(rootH, webInset)
         } else {
-            dock?.visibility = View.VISIBLE // v45:面板态也恢复,旧写法只恢复网页态
-            if (web) webEnergy?.visibility = View.VISIBLE
+            dock?.visibility = if (up) View.GONE else View.VISIBLE
+            webEnergy?.visibility = if (web && !up) View.VISIBLE else View.GONE
             for (e in listOf(webEdgeLeft, webEdgeRight)) e?.let {
                 val lp = it.layoutParams as FrameLayout.LayoutParams
                 if (lp.bottomMargin != dp(240)) { lp.bottomMargin = dp(240); it.layoutParams = lp }
@@ -299,6 +304,11 @@ class AssistantSession(ctx: Context) : VoiceInteractionSession(ctx) {
             onHold = { toggleHold() },
             onMute = { toggleMute() },
             onHangUp = { hangUp() },
+            onRedial = {
+                RunLog.i("按钮", "你点了重新通话（挂断留页文字态）")
+                panel?.setCallEnded(false); dock?.setTextMode(false)
+                WebCapsule.get(ctx).clickCall()
+            },
             onExpand = {
                 // 坞身点击或上滑回长按页（15:49 那个「只剩坞、没回路」的补法）
                 if (Surface.current == SurfaceState.WEB) {
@@ -466,7 +476,7 @@ class AssistantSession(ctx: Context) : VoiceInteractionSession(ctx) {
                 val p = panel
                 if (p != null && p.width > 0) {
                     region.set(p.boundsInParent())
-                    dock?.let { region.union(it.boundsInParent()) }
+                    dock?.let { if (it.visibility == View.VISIBLE) region.union(it.boundsInParent()) }
                 } else {
                     val dm = context.resources.displayMetrics
                     region.set(0, (dm.heightPixels * 0.30).toInt(), dm.widthPixels, dm.heightPixels)
@@ -530,8 +540,13 @@ class AssistantSession(ctx: Context) : VoiceInteractionSession(ctx) {
         override fun tell(msg: String) { addMsg(msg) }
         override fun syncDock() { dock?.syncFromPhase() }
         override fun onEnded() {
-            hideReason = "hangup"
-            h.postDelayed({ if (showing) Surface.go(SurfaceState.ISLAND, "挂断回执到了") }, 650)
+            // v50:挂断只断通话,长按页留文字态还能打字;点外面/收起才回岛
+            hideReason = "hangup-stay"
+            if (Surface.current == SurfaceState.WEB)
+                Surface.go(SurfaceState.PANEL, "挂断留页回长按页文字态")
+            panel?.setCallEnded(true); dock?.setTextMode(true)
+            addMsg("通话已结束，可打字。想再通话点坞上的重新通话，点外面就收起。")
+            armAutoHide()
         }
         override fun onHangUpFailed() {
             // 通话还连着：页面不许关，把网页露出来，官网自己的挂断钮就在那层里
@@ -693,6 +708,22 @@ class AssistantSession(ctx: Context) : VoiceInteractionSession(ctx) {
     // ---------- 送达队列上屏 ----------
     private fun renderQueue(bubbles: List<SendQueue.Bubble>) {
         val p = panel ?: return
+        // v50 打字闪烁:组字(composing)期间不重排队列,停手后补画一次;
+        // 状态行照常更新(refresh),对话流不动,候选条不跳。
+        val composing = try {
+            android.view.inputmethod.BaseInputConnection
+                .getComposingSpanStart(p.input.text) >= 0
+        } catch (e: Exception) { false }
+        if (composing) {
+            if (!queueRenderDeferred) {
+                queueRenderDeferred = true
+                h.postDelayed({
+                    queueRenderDeferred = false
+                    renderQueue(SendQueue.bubbles())
+                }, 700)
+            }
+            return
+        }
         val ids = HashSet<String>()
         // 气泡跨唤醒保留（第 3 段）：未送达的永远在，已送达的留最近 12 条，
         // 不再按唤醒时刻把它们挡在门外（s1 就是这么没的）
@@ -701,6 +732,16 @@ class AssistantSession(ctx: Context) : VoiceInteractionSession(ctx) {
         for (b in bubbles) {
             if (b.state == SendQueue.State.DELIVERED && b.id !in deliveredKeep) continue
             ids.add(b.id); queueShown.add(b.id)
+            // v50 气泡签名去抖:id+状态+人话+正文+图+动作没变,整条跳过
+            val sig = b.state.name + "|" + b.human + "|" + b.display + "|" +
+                (b.imageFile?.absolutePath ?: "") + "/" + (b.imageFile?.length() ?: 0) +
+                "|" + b.canRetry + b.canSkip + b.canDelete + b.canClearAttachment
+            if (queueSig[b.id] == sig && p.chat.hasEntry(b.id)) {
+                if (b.state == SendQueue.State.DELIVERED && deliveredSeen.add(b.id))
+                    IslandPhase.textSentAt = System.currentTimeMillis()
+                continue
+            }
+            queueSig[b.id] = sig
             p.chat.addUser(b.id, b.display)
             p.chat.setQueueImage(b.id, b.imageFile)   // 截到什么就展示什么
             p.chat.markQueue(b.id, b.human)   // 人话原样，状态挂图上或图下
@@ -735,7 +776,7 @@ class AssistantSession(ctx: Context) : VoiceInteractionSession(ctx) {
         // 删掉/清掉的条目从流里走
         val live = ids
         for (id in queueShown.toList()) if (id !in live) {
-            p.chat.removeEntry(id); queueShown.remove(id)
+            p.chat.removeEntry(id); queueShown.remove(id); queueSig.remove(id)
         }
     }
 
@@ -959,8 +1000,12 @@ class AssistantSession(ctx: Context) : VoiceInteractionSession(ctx) {
 
     // ---------- 刷新 ----------
     private fun refresh() {
-        if (Surface.current == SurfaceState.PANEL && dock?.visibility != View.VISIBLE)
+        if (Surface.current == SurfaceState.PANEL && !sessionKeyboardUp &&
+            dock?.visibility != View.VISIBLE)
             dock?.visibility = View.VISIBLE
+        if (Surface.current == SurfaceState.PANEL && sessionKeyboardUp &&
+            dock?.visibility == View.VISIBLE)
+            dock?.visibility = View.GONE
         val snap = IslandPhase.snapshot()
         panel?.update(snap)
         dock?.syncFromPhase()
@@ -981,17 +1026,13 @@ class AssistantSession(ctx: Context) : VoiceInteractionSession(ctx) {
             IslandPhase.analyzingUntil = 0; analyzingSince = 0
         }
         val now = System.currentTimeMillis()
-        if (prevInCall && !snap.inCall && showing && hideReason != "hangup") {
-            RunLog.i("通话", "通话自己结束了，页面 3 秒没人碰就自关")
-            addMsg("通话结束了。我回岛上守着，你打字或点按钮我就留在这。")
-            val at = now
-            h.postDelayed({
-                if (showing && !IslandState.inCallNow && !IslandPhase.callIntent &&
-                    lastInteractAt <= at) {
-                    hideReason = "call-ended"
-                    Surface.go(SurfaceState.ISLAND, "通话自己结束，页面自关")
-                }
-            }, 3000)
+        if (snap.inCall) { panel?.setCallEnded(false); dock?.setTextMode(false) }
+        if (prevInCall && !snap.inCall && showing && hideReason != "hangup-stay") {
+            // v50:通话自己结束也不自关,留文字态还能打字;点外面才收
+            RunLog.i("通话", "通话自己结束了，页面留文字态不自关")
+            panel?.setCallEnded(true); dock?.setTextMode(true)
+            addMsg("通话已结束，可打字。想再通话点坞上的重新通话，点外面就收起。")
+            armAutoHide()
         }
         prevInCall = snap.inCall
         updateBanner()
@@ -1069,6 +1110,13 @@ class AssistantSession(ctx: Context) : VoiceInteractionSession(ctx) {
 
     override fun onShow(args: Bundle?, showFlags: Int) {
         super.onShow(args, showFlags)
+        // v50 锁屏闸：系统/跳板/恢复标志都绕不过这一道。锁着不进会话、
+        // 不截图、不拨通话；正在进行的通话不强挂，解锁后长按恢复。
+        if (LockGate.blocked(context, "onShow")) {
+            hideReason = "locked"; showing = false; selfShowing = false
+            try { hide() } catch (ignored: Exception) {}
+            return
+        }
         showing = true; selfShowing = true
         // 选文件回来的恢复放最前面：跳过截图、跳过拨号、不重置现场、不重抽光
         if (args?.getString(FilePickerActivity.KEY_RESTORE) ==
@@ -1085,6 +1133,7 @@ class AssistantSession(ctx: Context) : VoiceInteractionSession(ctx) {
         // 网页回屏外、圈选撤层），reenter 因为系统藏窗可能没走完 onHide。
         // 放在入场动画和截图之前，面板先真在场再谈样子
         Surface.go(SurfaceState.PANEL, "长按唤醒", reenter = true)
+        panel?.setCallEnded(false); dock?.setTextMode(false)
         IslandGate.setPagePresent(true, "长按页唤醒")
         IslandGate.setTempHidden(false, "长按页唤醒")
         shownAt = System.currentTimeMillis()

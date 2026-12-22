@@ -88,19 +88,19 @@ object CallControls {
      */
     fun hangUp(ctx: Context, ui: Ui) {
         if (hangupPending) {
-            ui.tell("还在挂，等官网确认断了我再关。")
+            ui.tell("还在挂，等官网确认这通真断了。")
             return
         }
         RunLog.i("按钮", "你点了挂断 | 通话=" + IslandState.inCallNow +
             " 界面状态=" + Surface.current)
         hangupPending = true
-        if (IslandState.inCallNow) ui.tell("我在挂，等官网确认这通真断了我再关页面。")
+        if (IslandState.inCallNow) ui.tell("我在挂，等官网确认这通真断了。")
         WebCapsule.get(ctx).hangUp { result ->
             h.post {
                 hangupPending = false
                 when {
                     result.startsWith("ended") -> {
-                        ui.tell("挂了，官网那边确认结束了，我回岛上守着。")
+                        ui.tell("挂了，官网那边确认结束了。")
                         ui.syncDock(); ui.onEnded()
                     }
                     result.startsWith("failed") -> {

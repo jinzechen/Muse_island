@@ -166,16 +166,23 @@ class ChatStreamView(ctx: Context) : FrameLayout(ctx) {
 
     fun markQueue(key: String, human: String, onTap: (() -> Unit)? = null) {
         val e = entries.lastOrNull { it.key == key } ?: return
-        // 有图时状态挂图上，文字行收起来，同一个状态不许出现两处
+        // v50 打字闪烁:状态没变不 setText、不滚动。旧写法每轮全量
+        // setText+scrollToBottom,打字触发巡检就整流闪。
         if (e.imgWrap.visibility == VISIBLE) {
+            val vis = if (human.isEmpty()) GONE else VISIBLE
+            if (e.imgStatus.text.toString() == human && e.imgStatus.visibility == vis &&
+                e.meta.visibility == GONE) return
             e.imgStatus.text = human
-            e.imgStatus.visibility = if (human.isEmpty()) GONE else VISIBLE
+            e.imgStatus.visibility = vis
             e.meta.visibility = GONE
             if (following) scrollToBottom()
             return
         }
+        val vis = if (human.isEmpty()) GONE else VISIBLE
+        if (e.meta.text.toString() == human && e.meta.visibility == vis &&
+            e.meta.isClickable == (onTap != null)) return
         e.meta.text = human
-        e.meta.visibility = if (human.isEmpty()) GONE else VISIBLE
+        e.meta.visibility = vis
         e.meta.setOnClickListener(if (onTap == null) null else OnClickListener { onTap() })
         e.meta.isClickable = onTap != null
         if (following) scrollToBottom()

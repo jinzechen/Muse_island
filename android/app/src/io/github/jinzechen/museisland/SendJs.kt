@@ -628,11 +628,17 @@ function dispatchPaste(target,file,text){
 }
 function insertText(c,text){
  c.focus();
+ // v50 s97:程序化填字网页可能不认,发送钮假启用/点了不提交。填前
+ // beforeinput、填后 InputEvent(input) 一套派齐并保持聚焦,让网页
+ // 自己的状态机真收到这次输入(用户靠键盘换行才发出去就是缺这步)。
+ try{c.dispatchEvent(new InputEvent('beforeinput',{bubbles:true,cancelable:true,
+  inputType:'insertText',data:text}));}catch(e){}
  if(c.tagName==='TEXTAREA'||c.tagName==='INPUT'){
   var proto=c.tagName==='TEXTAREA'?window.HTMLTextAreaElement.prototype:window.HTMLInputElement.prototype;
   var desc=Object.getOwnPropertyDescriptor(proto,'value');
   if(desc&&desc.set)desc.set.call(c,text);else c.value=text;
-  c.dispatchEvent(new Event('input',{bubbles:true}));
+  try{c.setSelectionRange(text.length,text.length);}catch(e){}
+  c.dispatchEvent(new InputEvent('input',{bubbles:true,inputType:'insertText',data:text}));
   c.dispatchEvent(new Event('change',{bubbles:true}));
  }else{
   try{
@@ -643,8 +649,8 @@ function insertText(c,text){
   }catch(e){}
   if(window.__miNorm(window.__miComposerText(c)).indexOf(ID)<0){
    c.textContent=text;
-   c.dispatchEvent(new InputEvent('input',{bubbles:true,inputType:'insertText',data:text}));
   }
+  c.dispatchEvent(new InputEvent('input',{bubbles:true,inputType:'insertText',data:text}));
  }
  // 塞没塞进去看尾巴和长度量级,不看"长度大于零"(框里有旧草稿也会大于零)
  var got=window.__miNorm(window.__miComposerText(c));
@@ -716,6 +722,16 @@ function findSendButton(c){
   // 是用户自己的草稿就绝不覆盖,回队列等他发完或清掉
   var draft=window.__miNorm(window.__miComposerText(composer));
   var reuse=draft.length>0&&new RegExp('长按页[^）]{0,48}·\\s*'+ID+'\\s*）').test(draft);
+  if(draft.length>0&&!reuse&&/（长按页[^）]{0,48}·\s*s\d+\s*）\s*$/.test(draft)){
+   // v50:框里是自家旧条目残留(尾巴认得出、不是这条),清掉自愈,
+   // 不再无限 wait 把后面全堵死。用户自己的草稿没有这条尾巴,不碰。
+   log('own-draft-residual-cleared len='+draft.length);
+   try{composer.focus();var sel0=window.getSelection();sel0.selectAllChildren(composer);
+    document.execCommand('delete',false,null);}catch(e){}
+   if(composer.tagName==='TEXTAREA'||composer.tagName==='INPUT')composer.value='';
+   composer.dispatchEvent(new InputEvent('input',{bubbles:true,inputType:'deleteContentBackward'}));
+   draft=window.__miNorm(window.__miComposerText(composer));
+  }
   if(draft.length>0&&!reuse){done('wait','composer-has-draft',{draftLen:draft.length});return;}
   var imgHow=HASFILE?'':'none',imgReady='';
   if(via!=='paste-listener'){
@@ -831,7 +847,8 @@ function findSendButton(c){
    if(!insertText(composer,TEXT)){done('failed','insert-failed',
     {gotLen:window.__miNorm(window.__miComposerText(composer)).length});return;}
    log('inserted len='+TEXT.length);
-  }else log('reusing-own-draft');
+  }else{log('reusing-own-draft');composer.focus();
+   composer.dispatchEvent(new InputEvent('input',{bubbles:true,inputType:'insertText'}));}
   // 文字稳定 300ms 再找发送钮,React 还在消化输入时钮常常是禁用的
   var snap=window.__miNorm(window.__miComposerText(composer));
   await sleep(300);
@@ -876,14 +893,37 @@ function findSendButton(c){
   window.__miPending[ID]={baseline:base,hasImg:HASIMG,hasAttach:HASFILE,clickedAt:Date.now(),
    attachName:ATTACH?ATTACH.name:'',origName:ATTACH?(ATTACH.orig||''):''};
   if(window.__miPendingArm)window.__miPendingArm();
+  composer.focus();
   send.e.click();
   log('clicked '+send.how+' "'+send.label+'"');
-  await sleep(600);
-  var left=window.__miNorm(window.__miComposerText(composer)).length;
-  // 框空没空只是旁证,写进 steps 供事后对,判定只等回执
-  log('composer-left='+left);
+  // v50 s97 发送确认硬校验:点了不算发。composer 清空且附件离开
+  // 才算提交成功;未清自动补 Enter 一次(与用户手动换行同路径);
+  // 仍未清明确失败转卡住明说,绝不无限 wait、绝不重复填入双份。
+  function submitCleared(){
+   var c2=window.__miFindComposer()||composer;
+   if(window.__miNorm(window.__miComposerText(c2)).length>0)return false;
+   if(HASFILE){try{if(window.__miAttachInv(c2,OWN).total>0)return false;}catch(e){}}
+   return true;
+  }
+  var cleared=await waitFor(function(){return submitCleared()?true:null;},1600,150);
+  var enterUsed=false;
+  if(!cleared){
+   enterUsed=true;log('submit-not-cleared-after-click,补Enter一次');
+   var c3=window.__miFindComposer()||composer;c3.focus();
+   ['keydown','keypress','keyup'].forEach(function(t){
+    try{c3.dispatchEvent(new KeyboardEvent(t,{bubbles:true,cancelable:true,
+     key:'Enter',code:'Enter',keyCode:13,which:13}));}catch(e){}
+   });
+   cleared=await waitFor(function(){return submitCleared()?true:null;},2000,150);
+  }
+  var left=window.__miNorm(window.__miComposerText(
+   window.__miFindComposer()||composer)).length;
+  log('composer-left='+left+' submitCleared='+!!cleared+' enterUsed='+enterUsed);
+  if(!cleared){done('failed','submit-not-cleared',
+   {via:via,imgHow:imgHow,composerLeft:left,enterUsed:enterUsed});return;}
   done('clicked',send.how,{via:via,imgHow:imgHow,imgReady:imgReady,
-   baseline:baseline.length,composerLeft:left});
+   baseline:baseline.length,composerLeft:left,submitCleared:true,
+   enterUsed:enterUsed});
  }catch(e){done('failed','err',{detail:String(e&&e.message||e).slice(0,120)});}
 })();
 return 'started';

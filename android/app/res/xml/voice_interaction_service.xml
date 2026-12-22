@@ -3,4 +3,4 @@
     android:sessionService="io.github.jinzechen.museisland.AssistantSessionService"
     android:recognitionService="io.github.jinzechen.museisland.IslandRecognitionService"
     android:supportsAssist="true"
-    android:supportsLaunchVoiceAssistFromKeyguard="true" />
+    android:supportsLaunchVoiceAssistFromKeyguard="false" />

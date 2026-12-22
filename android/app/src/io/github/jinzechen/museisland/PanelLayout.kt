@@ -55,6 +55,8 @@ class DockActions(
     val onHold: () -> Unit = {},
     val onMute: () -> Unit = {},
     val onHangUp: () -> Unit = {},
+    /** v50 挂断留页文字态：坞变重新通话/收起。 */
+    val onRedial: () -> Unit = {},
     /** 点坞身：网页态回长按页的回路（15:49 只剩坞没回路的补法）。 */
     val onExpand: () -> Unit = {},
     /** 从坞上滑：收起成岛。用户定的，两边边缘往里都是返回，收起不抢返回，
@@ -113,6 +115,8 @@ class IslandPanel(ctx: Context, private val actions: PanelActions) : FrameLayout
     private var inCallSince = 0L
     private var warnedConnecting = false
     private var keyboardMode = false
+    private var callEndedNotice = false
+    fun setCallEnded(on: Boolean) { callEndedNotice = on }
 
     init {
         isClickable = true
@@ -344,9 +348,12 @@ class IslandPanel(ctx: Context, private val actions: PanelActions) : FrameLayout
     }
 
     private fun layoutContent(keyboard: Boolean, sheetBottomGap: Int) {
-        // 让位顺序写死：通话坞 > 输入 > 电平 > 对话 > 助手 > 动作卡
+        // v50 键盘让位:键盘起能量条+动作排整排 GONE(不是压矮),
+        // 输入行贴键盘上沿、不给通话坞留座(坞在会话层同步 GONE);
+        // 键盘落下整套恢复。HIG virtual-keyboards:重要界面保持可见。
         actionRow.visibility = if (keyboard) GONE else VISIBLE
-        (energyBar.layoutParams as LinearLayout.LayoutParams).height = dp(if (keyboard) 44 else 62)
+        energyBar.visibility = if (keyboard) GONE else VISIBLE
+        (energyBar.layoutParams as LinearLayout.LayoutParams).height = dp(62)
         (header.layoutParams as LinearLayout.LayoutParams).height = dp(if (keyboard) 64 else 78)
         (avatar.layoutParams as LinearLayout.LayoutParams).apply {
             width = dp(if (keyboard) 58 else 72); height = width
@@ -355,7 +362,8 @@ class IslandPanel(ctx: Context, private val actions: PanelActions) : FrameLayout
         val dockTopFromSheetBottom = dp(PanelMetrics.DOCK_BOTTOM_DP + PanelMetrics.DOCK_H_DP) -
             sheetBottomGap
         val inputLp = inputRow.layoutParams as LayoutParams
-        inputLp.bottomMargin = dockTopFromSheetBottom + dp(PanelMetrics.GAP_DP)
+        inputLp.bottomMargin = if (keyboard) dp(8)
+            else dockTopFromSheetBottom + dp(PanelMetrics.GAP_DP)
         inputRow.layoutParams = inputLp
         val contentLp = content.layoutParams as LayoutParams
         contentLp.bottomMargin = inputLp.bottomMargin + dp(PanelMetrics.INPUT_H_DP + 6)
@@ -412,18 +420,24 @@ class IslandPanel(ctx: Context, private val actions: PanelActions) : FrameLayout
             label.length > 7 -> label.take(7)
             else -> label.removeSuffix("…")
         }
+        if (callEndedNotice && !snap.inCall) label = "通话已结束"
         if (statusText.text.toString() != label) statusText.text = label
-        statusDot.background = roundedBg(
-            if (snap.inCall || snap.phase == Phase.CONNECTING) IslandColors.YELLOW
-            else IslandColors.BASELINE_GRAY, dp(5).toFloat())
-        subText.text = when {
+        val dotColor = if (snap.inCall || snap.phase == Phase.CONNECTING) IslandColors.YELLOW
+            else IslandColors.BASELINE_GRAY
+        if (statusDot.tag != dotColor) {
+            statusDot.tag = dotColor
+            statusDot.background = roundedBg(dotColor, dp(5).toFloat())
+        }
+        val sub = when {
             snap.inCall && inCallSince > 0 -> {
                 val s = (now - inCallSince) / 1000
                 String.format("通话 %d:%02d", s / 60, s % 60)
             }
             snap.phase == Phase.CONNECTING -> "连上就开口"
+            callEndedNotice -> "可打字，或点重新通话"
             else -> "能打字、能圈选"
         }
+        if (subText.text.toString() != sub) subText.text = sub
         FrostedBackdrop.offer(AssistCapture.screenshot)   // 身份比对，换图才重算
     }
 
@@ -466,6 +480,7 @@ class IslandCallDock(ctx: Context, private val actions: DockActions) : FrameLayo
     private val hangBtn: Button
     private var holdOn = false
     private var muted = false
+    private var textMode = false
 
     init {
         elevation = dp(24).toFloat()
@@ -483,8 +498,8 @@ class IslandCallDock(ctx: Context, private val actions: DockActions) : FrameLayo
             IslandColors.GRAY_BTN, IslandColors.TEXT, iconDp = 24)
         hangBtn = iconOnlyButton(ctx, "phone-down", "挂断通话",
             IslandColors.RED, Color.WHITE, iconDp = 28, stroke = 0)
-        holdBtn.setOnClickListener { pressFeedback(it, actions.onInteract); actions.onHold() }
-        muteBtn.setOnClickListener { pressFeedback(it, actions.onInteract); actions.onMute() }
+        holdBtn.setOnClickListener { pressFeedback(it, actions.onInteract); if (textMode) actions.onRedial() else actions.onHold() }
+        muteBtn.setOnClickListener { pressFeedback(it, actions.onInteract); if (textMode) actions.onSwipeUp() else actions.onMute() }
         hangBtn.setOnClickListener { pressFeedback(it, actions.onInteract); actions.onHangUp() }
         row.gravity = Gravity.CENTER
         row.addView(holdBtn, LinearLayout.LayoutParams(dp(56), dp(56)))
@@ -552,16 +567,37 @@ class IslandCallDock(ctx: Context, private val actions: DockActions) : FrameLayo
 
     /** 形态跟真状态走，协调者切完音频轨再调，不在点击里自己预支。 */
     fun setHold(on: Boolean) {
+        if (textMode) { holdOn = on; return }
         if (holdOn == on) return; holdOn = on
         restyle(holdBtn, if (on) "play" else "pause", on)
         holdBtn.contentDescription = if (on) "已暂停，点这里继续听" else "暂停听，通话还连着"
     }
 
     fun setMuted(on: Boolean) {
+        if (textMode) { muted = on; return }
         if (muted == on) return; muted = on
         restyle(muteBtn, "mic-off", on)
         muteBtn.contentDescription = if (on) "已静音，点这里开麦" else "静音，只关你的麦"
     }
+
+    /** v50 挂断留页：坞变「重新通话 / 收起」，挂断键收起；通话回来三键复原。 */
+    fun setTextMode(on: Boolean) {
+        if (textMode == on) return; textMode = on
+        hangBtn.visibility = if (on) GONE else VISIBLE
+        (muteBtn.layoutParams as? LinearLayout.LayoutParams)?.let {
+            it.rightMargin = if (on) 0 else dp(36); muteBtn.layoutParams = it }
+        if (on) {
+            restyle(holdBtn, "phone", false)
+            holdBtn.contentDescription = "重新通话"
+            restyle(muteBtn, "chevron-down", false)
+            muteBtn.contentDescription = "收起页面"
+        } else {
+            holdOn = !holdOn; setHold(!holdOn)   // 强制重画图标
+            muted = !muted; setMuted(!muted)
+        }
+        requestLayout()
+    }
+    fun isTextMode(): Boolean = textMode
 
     fun syncFromPhase() { setHold(IslandPhase.holdOn); setMuted(IslandPhase.micMuted) }
 

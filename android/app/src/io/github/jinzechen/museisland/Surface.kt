@@ -166,8 +166,9 @@ class SinglePageGuard {
 object EdgeGestures {
     const val EDGE_DP = 36f // v43 学AOSP EdgeBack:边缘带窄(系统约一指宽),72太敏感误退          // 离边这么宽起手都算判定带
     const val SLOP_DP = 6f           // 位移过这个数开始判方向
-    const val CLAIM_DP = 18f // v45 s57 学AOSP/HyperOS边缘返回:贴边朝里滑过slop即认,不用长按 // 学ItemTouchHelper:过半/长距才认,16太短         // 朝里横移过这个数就接管
-    const val AXIS_RATIO = 1.2f // v45 轴比放宽,正常纵滚仍由纵向占优REJECT挡     // 横向压过纵向这么多才算横滑
+    const val CLAIM_DP = 32f // v50:18dp只进跟手预览不锁方向,32dp才认领(官方黑色滑动按钮逻辑)
+    const val AXIS_RATIO = 1.5f // v50 轴比收紧,正常滚动/斜滑不误退
+    const val PREVIEW_DP = 18f     // 只跟手预览,不锁定方向
     const val PROBE_DP = 72f         // 探针日志只记离边这个范围内的起手
 
     enum class Swipe { LEFT_IN, RIGHT_IN, TOP_IN, BOTTOM_IN }
@@ -195,16 +196,16 @@ object EdgeGestures {
             if (inward < 0f) return Verdict.REJECT
             if (ax > ay * 1.8f && ax > 20f) return Verdict.REJECT
             if (inward >= CLAIM_DP && ay >= AXIS_RATIO * ax) return Verdict.CLAIM
-            if (inward >= 28f && ay > ax) return Verdict.CLAIM
+            if (inward >= 56f && ay >= 1.25f * ax) return Verdict.CLAIM
             return if (inward >= CLAIM_DP * 3) Verdict.REJECT else Verdict.PENDING
         }
         val inward = if (s == Swipe.LEFT_IN) dxDp else -dxDp
         val ax = kotlin.math.abs(dxDp); val ay = kotlin.math.abs(dyDp)
         if (maxOf(ax, ay) < SLOP_DP) return Verdict.PENDING
         if (inward < 0f) return Verdict.REJECT          // 朝外滑，不是返回
-        if (ay > ax * 1.8f && ay > 20f) return Verdict.REJECT // 纵向明显占优才放行
+        if (ay > ax * 1.5f && ay > 20f) return Verdict.REJECT // v50 纵向占优就放行,不误退
         if (inward >= CLAIM_DP && ax >= AXIS_RATIO * ay) return Verdict.CLAIM
-        if (inward >= 28f && ax > ay) return Verdict.CLAIM // 滑够远横向占优也认
+        if (inward >= 56f && ax >= 1.25f * ay) return Verdict.CLAIM // 滑够远第二档,防退不出
         return if (inward >= CLAIM_DP * 3) Verdict.REJECT else Verdict.PENDING
     }
 }

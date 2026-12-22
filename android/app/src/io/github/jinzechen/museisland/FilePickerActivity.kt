@@ -179,6 +179,7 @@ class FilePickerActivity : Activity() {
          * 一个文件，一条消息一份附件；类型先放图片和常见文档。
          */
         fun showNative(ctx: Context): Boolean {
+            if (LockGate.blocked(ctx, "选文件")) return false
             val hook = sessionHook
             val scene0 = try { hook?.snapshotForPicker() } catch (e: Exception) { null }
             val i = Intent(ctx, FilePickerActivity::class.java)
@@ -213,6 +214,7 @@ class FilePickerActivity : Activity() {
 
         fun show(ctx: Context, cb: ValueCallback<Array<Uri>>,
                  params: WebChromeClient.FileChooserParams?): Boolean {
+            if (LockGate.blocked(ctx, "网页选文件")) return false
             try { pending?.onReceiveValue(null) } catch (ignored: Exception) {}
             pending = cb
             val hook = sessionHook

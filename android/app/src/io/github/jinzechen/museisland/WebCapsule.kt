@@ -632,6 +632,7 @@ class WebCapsule private constructor(c: Context) {
 
     /** 长按/点岛回页：要通话。已经在拨就只拉回前台，绝不再点（洞三）。 */
     fun clickCall() {
+        if (LockGate.blocked(ctx, "clickCall")) return
         lateHangUntil = 0L   // 用户又要通话了，上一轮的迟到挂断盯防作废
         main.post {
             if (IslandState.inCallNow) {
@@ -974,6 +975,7 @@ class WebCapsule private constructor(c: Context) {
         var state = 0   // 0=待判 1=已接管 2=已放行整串
         var longHeld = false   // 按住过长按线=选字起手，整串放行
         var sendingCancel = false
+        var previewingWeb = false // v50 18dp只预览不锁
         wv.setOnTouchListener { _, e ->
             if (!borrowed || sendingCancel) return@setOnTouchListener false
             val d = ctx.resources.displayMetrics.density
@@ -1027,6 +1029,7 @@ class WebCapsule private constructor(c: Context) {
             when (e.actionMasked) {
                 android.view.MotionEvent.ACTION_DOWN -> {
                     downX = e.rawX; downY = e.rawY; downAt = e.eventTime; state = 0
+                    previewingWeb = false
                     longHeld = false
                     SendQueue.onWebTouched()
                     RunLog.i("按钮", "网页触摸 DOWN (" + xDp.toInt() + "," + yDp.toInt() +
@@ -1053,7 +1056,26 @@ class WebCapsule private constructor(c: Context) {
                     else {
                         val dx = (e.rawX - downX) / d; val dy = (e.rawY - downY) / d
                         val why = judgeAll(dx, dy)
-                        if (why != null) claim(why, dx, dy) else false
+                        if (why != null) claim(why, dx, dy) else {
+                            // v50:边缘带内朝里18dp只跟手预览,不接管触摸串;
+                            // 32dp认领后才锁定,滑回预览取消回弹
+                            val bandP = EdgeGestures.bandOf(downX / d, widthDp)
+                            val inwardP = when (bandP) {
+                                EdgeGestures.Swipe.LEFT_IN -> dx
+                                EdgeGestures.Swipe.RIGHT_IN -> -dx
+                                else -> 0f
+                            }
+                            if (bandP != null && inwardP >= EdgeGestures.PREVIEW_DP &&
+                                kotlin.math.abs(dx) > kotlin.math.abs(dy) &&
+                                !selectionActive && !editableFocused) {
+                                previewingWeb = true
+                                predictiveProgress(
+                                    if (bandP == EdgeGestures.Swipe.LEFT_IN) 1 else -1, inwardP)
+                            } else if (previewingWeb && inwardP < EdgeGestures.PREVIEW_DP) {
+                                previewingWeb = false; predictiveCancel()
+                            }
+                            false
+                        }
                     }
                 }
                 android.view.MotionEvent.ACTION_UP -> {
@@ -1081,10 +1103,18 @@ class WebCapsule private constructor(c: Context) {
                     if (state == 0) {
                         val why = judgeAll(dx, dy)
                         if (why != null) {
-                            // 快速一甩抬手补判：已过提交线直接提交动画
+                            // v50 抬手补判:认领≠提交,过72dp/甩速700才退
                             claim(why + "·抬手补判", dx, dy)
-                            predictiveCommit(why + "·抬手补判"); state = 0
+                            val inward = if (predDirLocal == 0) -dy else
+                                if (predDirLocal > 0) dx else -dx
+                            val vel = inward * 1000f / maxOf(1L, e.eventTime - downAt)
+                            if (PredictiveBack.commit(inward, vel))
+                                predictiveCommit(why + "·抬手补判")
+                            else predictiveCancel()
+                            state = 0
                             return@setOnTouchListener true
+                        } else if (previewingWeb) {
+                            previewingWeb = false; predictiveCancel() // 预览滑回/未过线回弹
                         }
                     }
                     if (state != 1 && (kotlin.math.abs(dx) > 24f || kotlin.math.abs(dy) > 24f))
@@ -1094,7 +1124,8 @@ class WebCapsule private constructor(c: Context) {
                     val was = state == 1; state = 0; was
                 }
                 android.view.MotionEvent.ACTION_CANCEL -> {
-                    if (state == 3) predictiveCancel() // 系统抢走=取消回弹
+                    if (state == 3 || previewingWeb) predictiveCancel() // 系统抢走=取消回弹
+                    previewingWeb = false
                     RunLog.i("按钮", "网页触摸 CANCEL (" + xDp.toInt() + "," + yDp.toInt() +
                         ")dp（系统抢走）")
                     state = 0; false

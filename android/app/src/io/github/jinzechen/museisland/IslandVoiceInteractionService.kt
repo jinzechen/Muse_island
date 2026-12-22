@@ -51,6 +51,7 @@ class IslandVoiceInteractionService : VoiceInteractionService() {
         @JvmStatic
         fun showAssistant(): Boolean {
             val i = instance
+            if (i != null && LockGate.blocked(i, "showSession")) return true // 已拦下，别让调用方走兜底绕过去
             if (i != null && AssistCapture.screenshotStripped) {
                 try {
                     val t = android.content.Intent(i, AssistTrampolineActivity::class.java)

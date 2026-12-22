@@ -260,6 +260,7 @@ class IslandOverlay(private val svc: AccessibilityService) {
                     false   // 只记落点，点击/长按照常走
                 }
                 tv.setOnClickListener {
+                    if (LockGate.blocked(ctx, "岛点开")) return@setOnClickListener
                     // 分区按形象在屏幕上的真实位置判：面板展开岛变宽、形象
                     // 跟着挪，固定 dp 分区会错位。右槽没通话是空的，不装有龙
                     val zone = IslandTouchPolicy.zone(downRawX, downRawY,
@@ -333,6 +334,7 @@ class IslandOverlay(private val svc: AccessibilityService) {
     /** 点中间/点文字：没通话开最近任务面板；通话中回长按页（回程不许断，
      *  这是收起不挂断的那条路，任务面板让位，记录里写清了）。 */
     private fun islandMainAction(ctx: Context) {
+        if (LockGate.blocked(ctx, "岛中间/文字")) return
         if (IslandState.inCallNow || IslandPhase.callIntent) {
             RunLog.i("按钮", "你点了岛中间/文字，通话中回长按页")
             expanded = false
@@ -350,6 +352,7 @@ class IslandOverlay(private val svc: AccessibilityService) {
     }
 
     private fun wakeFromIsland(ctx: Context) {
+        if (LockGate.blocked(ctx, "岛长按")) return
         Log.i(TAG, "island longclick wake call")
         val i = Intent(ctx, ShellService::class.java).setAction(ShellService.ACTION_WAKE)
         try { ctx.startForegroundService(i) } catch (e: Exception) { ctx.startService(i) }
