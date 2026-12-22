@@ -39,14 +39,24 @@ object IslandGate {
     interface Impl {
         fun onTempHidden(hidden: Boolean, why: String)
         fun onPagePresent(present: Boolean, why: String)
+        fun onLockHidden(hidden: Boolean, why: String) {} // s115第三维,默认空实现兼容旧注册方
+        fun islandAttached(): Boolean = false
+        fun windowState(): String = "岛没注册实现"
+        fun reshow(why: String) {}
     }
+    fun islandAttached(): Boolean = try { impl?.islandAttached() == true }
+        catch (e: Exception) { false }
+    fun windowState(): String = try { impl?.windowState() ?: "岛没注册实现" }
+        catch (e: Exception) { "岛窗查询出错" }
+    fun reshow(why: String) { try { impl?.reshow(why) } catch (e: Exception) {} }
 
     @Volatile private var impl: Impl? = null
     @Volatile var tempHidden = false; private set
     @Volatile var pagePresent = false; private set
+    @Volatile var lockHidden = false; private set // s115锁屏独立维度,不借tempHidden
 
     /** 岛现在准不准展开字幕/任务面板。IslandOverlay.update() 每轮读这一句。 */
-    val islandMayExpand: Boolean get() = !tempHidden && !pagePresent
+    val islandMayExpand: Boolean get() = !tempHidden && !pagePresent && !lockHidden
 
     /** 岛现在实际多高（px）。网页态的上沿贴着它，岛和坞之间整块是网页。 */
     @Volatile var islandHeightPx = 0
@@ -56,6 +66,7 @@ object IslandGate {
         // 顺序别换：先对齐页面在场，再对齐隐身，隐身永远是最后一句
         try { i.onPagePresent(pagePresent, "岛注册时对齐") } catch (e: Exception) { Log.w("IslandIslandGate", "align page", e) }
         try { i.onTempHidden(tempHidden, "岛注册时对齐") } catch (e: Exception) { Log.w("IslandIslandGate", "align hidden", e) }
+        try { i.onLockHidden(lockHidden, "岛注册时对齐") } catch (e: Exception) {}
         Log.i("IslandIslandGate", "registered pagePresent=" + pagePresent + " tempHidden=" + tempHidden)
     }
 
@@ -77,6 +88,14 @@ object IslandGate {
         if (i == null) Log.w("IslandIslandGate", "pagePresent=" + present + " why=" + why + " 但岛还没注册实现")
         else try { i.onPagePresent(present, why) } catch (e: Exception) { Log.w("IslandIslandGate", "pagePresent", e) }
         Log.i("IslandIslandGate", "pagePresent=" + present + " why=" + why)
+    }
+    fun setLockHidden(hidden: Boolean, why: String) {
+        if (lockHidden == hidden) return
+        lockHidden = hidden
+        val i = impl
+        if (i == null) Log.w("IslandGate", "lockHidden=" + hidden + " why=" + why + " 但岛还没注册实现")
+        else try { i.onLockHidden(hidden, why) } catch (e: Exception) { Log.w("IslandGate", "lockHidden", e) }
+        Log.i("IslandGate", "lockHidden=" + hidden + " why=" + why)
     }
 }
 

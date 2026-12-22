@@ -337,9 +337,22 @@ try{
   draftLen:c?window.__miNorm(window.__miComposerText(c)).length:-1,
   entry:entry?entry.label:'',
   entryDisabled:entry?!!entry.disabled:false,
+  vis:document.visibilityState, focus:document.hasFocus(),
+  active:(document.activeElement||{}).tagName||'',
   inCall:!!window.__miInCall,
   msgs:document.querySelectorAll('[data-message-id]').length});
 }catch(e){return JSON.stringify({err:String(e)});}})()
+"""
+
+    /** s114发送租约探针:复用 FindComposer/FindChatEntry 同一判定,
+     *  visible+focus+(composer 或可用 entry)才算就绪,通话无框认 entry。 */
+    val LEASE_PROBE_JS: String = LIB + """
+(function(){try{
+ var c=window.__miFindComposer();
+ var entry=c?null:window.__miFindChatEntry();
+ return document.visibilityState+' focus='+document.hasFocus()+
+  ' composer='+(c?'yes':'no')+' entry='+((entry&&!entry.disabled)?'yes':'no');
+}catch(e){return 'err '+e;}})()
 """
 
     /**
@@ -627,6 +640,20 @@ function dispatchPaste(target,file,text){
  }catch(e){return false;}
 }
 function insertText(c,text){
+ // s114原生点框+剪贴板粘贴优先,编辑器真认才算
+ try{var r0=c.getBoundingClientRect();
+  if(window.IslandBridge&&window.IslandBridge.nativeTap&&r0.width>0){
+   var tr=window.IslandBridge.nativeTap((r0.left+r0.width/2)/innerWidth,(r0.top+r0.height/2)/innerHeight);
+   log('composer native-tap '+tr);
+   if(String(tr).indexOf('ok=1')!==0){log('native-tap ok=0,合成click/focus兜底');try{c.click();}catch(e2){}}
+   c.focus();
+   var pr=window.IslandBridge.nativePaste(text);
+   log('native-paste '+pr);
+   if(String(pr).indexOf('ok=1')!==0)log('native-paste ok=0,走合成插入兜底');
+   var got0=window.__miNorm(window.__miComposerText(c));
+   if(got0.indexOf(ID)>=0)return true;
+   log('native-paste未被编辑器认,走合成兜底(日志标明)');
+  }}catch(e){log('native-paste err '+e);}
  c.focus();
  // v50 s97:程序化填字网页可能不认,发送钮假启用/点了不提交。填前
  // beforeinput、填后 InputEvent(input) 一套派齐并保持聚焦,让网页
@@ -647,9 +674,7 @@ function insertText(c,text){
    document.execCommand('delete',false,null);
    document.execCommand('insertText',false,text);
   }catch(e){}
-  if(window.__miNorm(window.__miComposerText(c)).indexOf(ID)<0){
-   c.textContent=text;
-  }
+  // s114删textContent假填:塞不进就insert-failed明说
   c.dispatchEvent(new InputEvent('input',{bubbles:true,inputType:'insertText',data:text}));
  }
  // 塞没塞进去看尾巴和长度量级,不看"长度大于零"(框里有旧草稿也会大于零)
@@ -693,7 +718,11 @@ function findSendButton(c){
    if(entry&&entry.disabled){done('wait','chat-entry-disabled',{entry:entry.label});return;}
    if(entry){
     log('chat-entry="'+entry.label+'"');
-    entry.e.click();
+    try{var er=entry.e.getBoundingClientRect();
+     var etr=window.IslandBridge.nativeTap((er.left+er.width/2)/innerWidth,(er.top+er.height/2)/innerHeight);
+     log('entry native-tap '+etr);
+     if(String(etr).indexOf('ok=1')!==0){log('entry native-tap ok=0,合成click兜底');entry.e.click();}
+    }catch(e){log('entry合成click兜底');entry.e.click();}
     composer=await waitFor(function(){return window.__miFindComposer();},3000,150);
     if(composer){via='chat-entry';log('entry-opened in '+(Date.now()-t0)+'ms');}
     else{done('wait','chat-entry-no-composer',{entry:entry.label});return;}
@@ -894,7 +923,11 @@ function findSendButton(c){
    attachName:ATTACH?ATTACH.name:'',origName:ATTACH?(ATTACH.orig||''):''};
   if(window.__miPendingArm)window.__miPendingArm();
   composer.focus();
-  send.e.click();
+  try{var sr=send.e.getBoundingClientRect();
+   var str=window.IslandBridge.nativeTap((sr.left+sr.width/2)/innerWidth,(sr.top+sr.height/2)/innerHeight);
+   log('send native-tap '+str);
+   if(String(str).indexOf('ok=1')!==0){log('send native-tap ok=0,合成click兜底');send.e.click();}
+  }catch(e){log('send合成click兜底');send.e.click();}
   log('clicked '+send.how+' "'+send.label+'"');
   // v50 s97 发送确认硬校验:点了不算发。composer 清空且附件离开
   // 才算提交成功;未清自动补 Enter 一次(与用户手动换行同路径);
@@ -910,10 +943,14 @@ function findSendButton(c){
   if(!cleared){
    enterUsed=true;log('submit-not-cleared-after-click,补Enter一次');
    var c3=window.__miFindComposer()||composer;c3.focus();
-   ['keydown','keypress','keyup'].forEach(function(t){
-    try{c3.dispatchEvent(new KeyboardEvent(t,{bubbles:true,cancelable:true,
-     key:'Enter',code:'Enter',keyCode:13,which:13}));}catch(e){}
-   });
+   var ner='';try{ner=window.IslandBridge.nativeEnter();log('native-enter '+ner);}catch(e){}
+   if(String(ner).indexOf('ok=1')!==0){
+    log('native-enter ok=0,合成Enter兜底');
+    ['keydown','keypress','keyup'].forEach(function(t){
+     try{c3.dispatchEvent(new KeyboardEvent(t,{bubbles:true,cancelable:true,
+      key:'Enter',code:'Enter',keyCode:13,which:13}));}catch(e){}
+    });
+   }
    cleared=await waitFor(function(){return submitCleared()?true:null;},2000,150);
   }
   var left=window.__miNorm(window.__miComposerText(

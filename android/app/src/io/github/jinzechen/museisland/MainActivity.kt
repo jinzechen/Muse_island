@@ -176,7 +176,7 @@ class MainActivity : Activity() {
         val titleRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
         }
-        titleRow.addView(label("权限和设置", 19f, 0xFFFFFFFF.toInt(), bold = true),
+        titleRow.addView(label("权限和设置", AppleTokens.TITLE3, 0xFFFFFFFF.toInt(), bold = true),
             LinearLayout.LayoutParams(0, -2, 1f))
         val close = iconOnlyButton(this, "chevron-down", "关闭设置",
             0xFF2C2C2E.toInt(), 0xFFEBEBF5.toInt(), iconDp = 20)
@@ -263,11 +263,11 @@ class MainActivity : Activity() {
         }
         col.addView(View(this).apply {
             background = LineIcon(icon,
-                if (dim) 0xFF636366.toInt() else 0xFFEBEBF5.toInt(),
+                if (dim) 0xFF98989F.toInt() else 0xFFEBEBF5.toInt(),
                 dp(27), 1.7f * resources.displayMetrics.density)
         }, LinearLayout.LayoutParams(dp(27), dp(27)))
         if (text.isNotEmpty()) col.addView(
-            label(text, 14.5f, if (dim) 0xFF636366.toInt() else 0xFFEBEBF5.toInt()).apply {
+            label(text, AppleTokens.SUBHEAD, if (dim) 0xFF98989F.toInt() else 0xFFEBEBF5.toInt()).apply {
                 gravity = Gravity.CENTER; maxLines = 1
             }, LinearLayout.LayoutParams(-2, -2).apply { topMargin = dp(5) })
         if (dot != null) col.addView(View(this).apply {
@@ -358,11 +358,11 @@ class MainActivity : Activity() {
             }
             val icon = View(this).apply {
                 background = LineIcon(cell.first,
-                    if (cell.second) 0xFFEBEBF5.toInt() else 0xFF636366.toInt(),
+                    if (cell.second) 0xFFEBEBF5.toInt() else 0xFF98989F.toInt(),
                     dp(26), 1.7f * resources.displayMetrics.density)
             }
             col.addView(icon, LinearLayout.LayoutParams(dp(26), dp(26)))
-            col.addView(label(listOf("灵动岛", "录音", "通话", "官网")[i], 11.5f,
+            col.addView(label(listOf("灵动岛", "录音", "通话", "官网")[i], AppleTokens.CAPTION1,
                 0xFF98989F.toInt()).apply { gravity = Gravity.CENTER },
                 LinearLayout.LayoutParams(-2, -2).apply { topMargin = dp(4) })
             val dot = View(this).apply {
@@ -467,6 +467,11 @@ class MainActivity : Activity() {
             "开着 · 分段" + (if (AppConfig.uploadUrl(this).isEmpty())
                 "不上传,用完就删" else "传你自己的服务器") + ",点这里关"
         else "关着（默认）· 点这里才打开", unknown = !recOn)
+        val autoCall = AppPrefs.autoCall(this)
+        healthRow("激活自动通话", true, View.OnClickListener {
+            AppPrefs.setAutoCall(this, !autoCall); buildHealth()
+        }, statusText = if (autoCall) "开着 · 长按直接拨号,点这里关"
+            else "关着（默认）· 长按进文字态手动拨,点这里开", unknown = !autoCall)
 
         val rec = checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) ==
                 PackageManager.PERMISSION_GRANTED
@@ -622,12 +627,12 @@ class MainActivity : Activity() {
             ok -> "已就绪"
             action != null -> "没就绪,点这里去系统设置打开"
             else -> "没就绪"
-        }, 12.5f, if (ok || unknown) 0xFF98989F.toInt() else IslandColors.YELLOW).apply {
+        }, AppleTokens.FOOTNOTE, if (ok || unknown) 0xFF98989F.toInt() else IslandColors.YELLOW).apply {
             setPadding(0, dp(2), 0, 0)
         })
         row.addView(col, LinearLayout.LayoutParams(0, -2, 1f))
         if (action != null) row.addView(View(this).apply {
-            background = LineIcon("chevron-left", 0xFF636366.toInt(), dp(16),
+            background = LineIcon("chevron-left", 0xFF98989F.toInt(), dp(16),
                 1.6f * resources.displayMetrics.density)
             rotation = 180f
         }, LinearLayout.LayoutParams(dp(16), dp(16)))

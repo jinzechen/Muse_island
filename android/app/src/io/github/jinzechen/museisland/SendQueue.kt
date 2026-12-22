@@ -147,6 +147,8 @@ object SendQueue {
     private var inFlight: String? = null       // 正在注入或等回执的那条，一次只有一条
     private var inFlightClicked = false
     private var pasteTriedThisCall = false
+    private var pasteTriesThisCall = 0
+    private val waitSince = HashMap<String, Long>()
     private var pasteTriedAt = 0L
     private val diagAt = HashMap<String, Long>()
     private val attachJournal = ArrayList<JSONObject>()  // 含已送达/已删的，残留多半是它们的
@@ -221,7 +223,7 @@ object SendQueue {
     }
 
     fun onCallTransition(inCall: Boolean) {
-        pasteTriedThisCall = false
+        pasteTriedThisCall = false; pasteTriesThisCall = 0
         RunLog.i("送达", (if (inCall) "通话开始" else "通话结束") +
             "，跑一次诊断探针并看看队列 | " + describe())
         // 定案要的两个探针点：接通后一份、挂断后一份，composer 真身
@@ -456,7 +458,8 @@ object SendQueue {
                     synchronized(lock) {
                         entries.firstOrNull { it.id == id }?.let {
                             it.state = State.QUEUED; it.reason = ""; it.clickedAt = 0
-                            it.baseline = JSONArray(); it.notBefore = 0; persistLocked()
+                            it.baseline = JSONArray(); it.notBefore = 0
+                            waitSince.remove(id); persistLocked()
                         }
                     }
                     RunLog.i("送达", "未知条目对账没查到，你点了重发，回队列 | act=" + id)
@@ -468,7 +471,8 @@ object SendQueue {
                 synchronized(lock) {
                     entries.firstOrNull { it.id == id }?.let {
                         it.state = State.QUEUED; it.attempts = 0; it.reason = ""
-                        it.skipped = false; it.notBefore = 0; persistLocked()
+                        it.skipped = false; it.notBefore = 0
+                        waitSince.remove(id); persistLocked()
                     }
                 }
                 RunLog.i("送达", "卡住的条目你点了重发 | act=" + id)
@@ -492,7 +496,7 @@ object SendQueue {
         synchronized(lock) {
             val e = entries.firstOrNull { it.id == id } ?: return
             if (e.imageName.isNotEmpty()) try { File(dir, e.imageName).delete() } catch (x: Exception) {}
-            entries.remove(e)
+            entries.remove(e); waitSince.remove(id)
             if (inFlight == id) { inFlight = null; inFlightClicked = false }
             persistLocked()
         }
@@ -510,6 +514,22 @@ object SendQueue {
      * 队列的脉搏。现有轮询每轮调一次就行，队列空了或有条目在飞时
      * 第一行就返回，不新开定时器、不添 CPU。
      */
+    fun hasPendingWork(): Boolean = synchronized(lock) {
+        entries.any { it.state == State.QUEUED || it.state == State.SENDING || it.state == State.UNKNOWN } }
+
+    /** s114重载逃生:队列有活默认挡重载,但页面判死(发不出,条目保留、
+     *  未知重载后先对账)或UNKNOWN超龄60秒且没有正在注入的条目时放行,
+     *  不被队列永久挡死。正在注入(SENDING)且页面没判死时不掐。 */
+    fun pendingBlocksReload(pageDead: Boolean): Boolean = synchronized(lock) {
+        val pend = entries.filter {
+            it.state == State.QUEUED || it.state == State.SENDING || it.state == State.UNKNOWN }
+        if (pend.isEmpty() || pageDead) return@synchronized false
+        val now = System.currentTimeMillis()
+        val oldestUnknown = pend.filter { it.state == State.UNKNOWN }
+            .minOfOrNull { if (it.clickedAt > 0) it.clickedAt else it.createdAt }
+        val unknownAged = oldestUnknown != null && now - oldestUnknown > 60_000L
+        !(unknownAged && pend.none { it.state == State.SENDING })
+    }
     fun kick(why: String) {
         val t = transport ?: return
         val now = System.currentTimeMillis()
@@ -535,9 +555,8 @@ object SendQueue {
         val page = t.pageState()
         val gate = when {
             !page.hasWeb -> "no-webview"
-            page.dialing -> "dialing"                              // 拨号中途不注入
-            page.health == "loading" || page.health == "empty-shell" ||
-                page.health == "error-page" || page.health == "render-gone" ||
+            // s114/s116拨号/loading不挡:租约露出探针优先,composer在就发
+            page.health == "error-page" || page.health == "render-gone" ||
                 page.health.startsWith("http") || page.health.startsWith("net") ->
                 "page-" + page.health
             else -> ""
@@ -549,6 +568,10 @@ object SendQueue {
         // 不重载、不断通话，处理完退回去
         t.wakePage("send:" + head.id) { wake ->
             if (wake.isNotEmpty()) RunLog.i("送达", "页面唤醒 | act=" + head.id + " " + wake)
+            if (wake.startsWith("send-not-ready")) {
+                synchronized(lock) { probeInFlight = false }
+                recordWait(head.id, "send-not-ready", page.inCall, 2_500); return@wakePage
+            }
             t.eval(SendJs.PROBE_JS) { v ->
                 synchronized(lock) { probeInFlight = false }
                 val o = try { JSONObject(v ?: "{}") } catch (e: Exception) { JSONObject() }
@@ -558,8 +581,9 @@ object SendQueue {
                 val composer = o.optBoolean("composer")
                 val entry = o.optString("entry")
                 val inCall = o.optBoolean("inCall", page.inCall)
-                val pasteAllowed = if (inCall) !pasteTriedThisCall
-                    else System.currentTimeMillis() - pasteTriedAt > 120_000
+                val pasteAllowed = if (inCall)
+                    pasteTriesThisCall < 3 && System.currentTimeMillis() - pasteTriedAt > 10_000
+                    else System.currentTimeMillis() - pasteTriedAt > 30_000
                 if (!composer && entry.isEmpty() && !pasteAllowed) {
                     recordWait(head.id, "no-composer", inCall, 2_500)
                     runDiag(if (inCall) "no-composer-in-call" else "no-composer")
@@ -575,17 +599,33 @@ object SendQueue {
         }
     }
 
+    /** s114 wait预算收口:所有wait/gate路径共用。草稿/附件/锁屏豁免
+     *  (且不累计豁免期);其余等满预算转STUCK明说,不无限排队。调用方持lock。 */
+    private fun applyWaitBudgetLocked(e: Entry, reason: String): Boolean {
+        if (reason in setOf("composer-has-draft", "composer-has-attachment",
+                "own-attachment-stuck", "locked")) { waitSince.remove(e.id); return false }
+        val since = waitSince.getOrPut(e.id) { System.currentTimeMillis() }
+        val budget = if (reason in setOf("dialing", "no-composer",
+                "chat-entry-disabled", "chat-entry-no-composer")) 15_000L else 30_000L
+        if (System.currentTimeMillis() - since <= budget) return false
+        e.state = State.STUCK; e.reason = "wait-timeout:" + reason; waitSince.remove(e.id)
+        RunLog.w("送达", "等满预算转卡住明说 | act=" + e.id + " " + e.reason)
+        return true
+    }
+
     /** 等条件撞一次墙：记次数、给冷却、立刻看看后面有没有能先走的。 */
     private fun recordWait(id: String, reason: String, inCall: Boolean, cooldownMs: Long) {
         synchronized(lock) {
             val e = entries.firstOrNull { it.id == id } ?: return
             if (e.state != State.QUEUED) return
             e.reason = reason; e.lastInCall = inCall; e.waitHits++
+            applyWaitBudgetLocked(e, reason)
             e.notBefore = System.currentTimeMillis() + cooldownMs
             persistLocked()
             RunLog.i("送达", "这条等条件（第" + e.waitHits + "次撞墙），后面的话先走 | act=" +
                 id + " 原因=" + reason)
         }
+        transport?.pageWorkDone("wait-done:" + id) // s114租约所有退出路径统一恢复
         notifyChanged()
         main.postDelayed({ kick("after-wait") }, 300)
     }
@@ -594,14 +634,15 @@ object SendQueue {
                              probe: JSONObject, why: String) {
         val t = transport ?: return
         val e = synchronized(lock) {
-            val x = entries.firstOrNull { it.id == id } ?: return
-            if (x.state != State.QUEUED || inFlight != null) return
+            val x = entries.firstOrNull { it.id == id } ?: return@synchronized null
+            if (x.state != State.QUEUED || inFlight != null) return@synchronized null
+            waitSince.remove(id)
             x.state = State.SENDING; x.reason = ""; x.lastInCall = inCall
             inFlight = id; inFlightClicked = false
             persistLocked()
             x
-        }
-        if (tryPaste) { pasteTriedThisCall = true; pasteTriedAt = System.currentTimeMillis() }
+        } ?: run { transport?.pageWorkDone("attempt-done:" + id); return }
+        if (tryPaste) { pasteTriedThisCall = true; pasteTriesThisCall++; pasteTriedAt = System.currentTimeMillis() }
         // 注入期间点到附件钮可能拉起系统选文件器，那是我们点的，不是用户
         // 要的，WebCapsule 那边按这个窗口把选择器按住
         suppressChooserUntil = System.currentTimeMillis() + INJECT_TIMEOUT_MS
@@ -709,8 +750,10 @@ object SendQueue {
                     }
                 }
             }
+            if (phase == "wait") applyWaitBudgetLocked(e, why) // s114 finishAttempt wait也收口
             persistLocked()
         }
+        transport?.pageWorkDone("attempt-done:" + id) // s114租约统一恢复
         notifyChanged()
         if (diagWhy.isNotEmpty()) runDiag(diagWhy)
         // 卡住的挡着路就别空转；排队的冷却到了轮询自然会再踢
@@ -740,21 +783,28 @@ object SendQueue {
             if (changed) {
                 transport?.pageWorkDone("ack-timeout:" + id)
                 notifyChanged(); kick("after-unknown")
+                listOf(3_000L, 6_000L, 10_000L).forEach { d ->
+                    main.postDelayed({ reconcile(id) { } }, d) } // s114自动对账
             }
         }, left.coerceAtLeast(0))
     }
 
     private fun setWait(id: String, reason: String, inCall: Boolean, log: Boolean) {
-        var changed = false
+        var changed = false; var stuck = false
         synchronized(lock) {
             val e = entries.firstOrNull { it.id == id } ?: return
-            if (e.state == State.QUEUED && (e.reason != reason || e.lastInCall != inCall)) {
-                e.reason = reason; e.lastInCall = inCall; persistLocked(); changed = true
-                if (log) RunLog.i("送达", "排队中，" + humanReason(reason, inCall) +
-                    " | act=" + id + " 原因=" + reason)
+            if (e.state == State.QUEUED) {
+                if (e.reason != reason || e.lastInCall != inCall) {
+                    e.reason = reason; e.lastInCall = inCall; changed = true
+                    if (log) RunLog.i("送达", "排队中，" + humanReason(reason, inCall) +
+                        " | act=" + id + " 原因=" + reason)
+                }
+                stuck = applyWaitBudgetLocked(e, reason) // s114 gate路径也收口(锁屏豁免)
+                if (changed || stuck) persistLocked()
             }
         }
-        if (changed) notifyChanged()
+        if (changed || stuck) notifyChanged()
+        if (stuck) main.postDelayed({ kick("after-gate-stuck") }, 300)
     }
 
     // ---------- 页面桥（WebCapsule 的 JavascriptInterface 转发到这里） ----------
@@ -897,7 +947,9 @@ object SendQueue {
     fun clearComposerAttachments(cb: (String) -> Unit) {
         val t = transport ?: run { cb("官网页面还没起来，没法清。"); return }
         t.wakePage("clear-attach") { _ ->
+            main.postDelayed({ t.pageWorkDone("clear-attach") }, 5_000) // eval不回话也恢复租约
             t.eval(SendJs.CLEAR_ATTACH_JS) { v ->
+                t.pageWorkDone("clear-attach") // s114清理完统一恢复租约
                 val o = try { JSONObject(v ?: "{}") } catch (e: Exception) { JSONObject() }
                 RunLog.i("送达", "你点了一键清理输入区附件 | 结果=" + o.toString().take(160))
                 // 堵着的条目冷却清掉、撞墙次数清零，当场重试
@@ -1086,7 +1138,7 @@ object SendQueue {
                 e.reason == "locked" -> "锁屏中，先解锁我再发这条"
                 e.reason == "composer-has-attachment" || e.reason == "own-attachment-stuck" ->
                     "输入框里有附件挡着，点下面清理就能接着发"
-                else -> "排队中"
+                else -> "排队中：" + humanReason(e.reason.removePrefix("wait-timeout:"), e.lastInCall)
             }
             State.SENDING -> if (e.clickedAt > 0) "发送中…"
                 else "发送中"
@@ -1099,7 +1151,7 @@ object SendQueue {
                 else -> "已送达"
             }
             State.UNKNOWN -> "没确认到，可能已经发了 · 我不会自己重发，点开先对账"
-            State.STUCK -> "卡住了 · " + humanReason(e.reason, e.lastInCall) +
+            State.STUCK -> "卡住了 · " + humanReason(e.reason.removePrefix("wait-timeout:"), e.lastInCall) +
                 "，点开能重发、跳过或删掉"
         }
         return Bubble(
@@ -1133,6 +1185,7 @@ object SendQueue {
         reason == "file-not-attached" -> "文件塞不进官网输入区（它可能不收这个类型）"
         reason == "probe-err" -> "页面探针没跑出来"
         reason == "dialing" -> "等通话接通"
+        reason == "send-not-ready" -> "官网页面还没露出就绪（可见/焦点/输入框没齐），我没盲发"
         reason == "no-webview" -> "官网页面还没起来"
         reason.startsWith("page-") -> "等官网页面恢复（" + reason.removePrefix("page-") + "）"
         reason == "img-not-attached" -> "截图附不上"

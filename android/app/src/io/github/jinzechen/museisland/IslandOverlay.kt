@@ -43,13 +43,14 @@ class IslandOverlay(private val svc: AccessibilityService) {
     private var touchView: View? = null
     private var touchParams: WindowManager.LayoutParams? = null
     // 分区（用户定的 A）：形象带点助手放音效，文字有自己一小块
-    // 触摸窗贴着文字真实位置（点中间文字开最近任务面板）。岛冻结布局
+    // 触摸窗贴着文字真实位置（点中间文字开对话页对话）。岛冻结布局
     // 一像素不动，加的只有触摸。代价说清：文字那一小条（最宽 150dp、
     // 文字多高它多高）底下的应用点不到，这是「文字要能点」的直接结果；
     // 搜索框其余部分照样能点，真机验收专门看这一条。
     private var textTouchView: View? = null
     private var textTouchParams: WindowManager.LayoutParams? = null
     private var tempHiddenNow = false
+    private var lockHiddenNow = false // s115锁屏维度,几何冻结只动显示/触摸权
     private var downRawX = 0f
     private var downRawY = 0f
     // 岛字幕(用户授权的唯一展开:说话/汇报时岛往下来显示真文字)。
@@ -61,29 +62,93 @@ class IslandOverlay(private val svc: AccessibilityService) {
     private var widthAnim: android.animation.ValueAnimator? = null
     private val captionTick = Runnable { update() }
     private val statusExpiryTick = Runnable { update() }   // 90 秒到点回常态，不等下一次推送
+    // s129/s130去抖:姿态稳定600ms才切、状态文字800ms、同文不重绘;
+    // 右形象通话期(含拨号意图)常驻,撤下须稳定600ms。几何一像素不动。
+    private val clipGate = StableGate<AvatarClip>(600)
+    private val textGate = StableGate<String>(800)
+    private val rightGate = RightAvatarGate(600)
+    private val widthGate = StableGate<Int>(600) // s132形态(150/240/320)迟滞
+    private val debounceTick = Runnable { update() }
+    private fun scheduleDebounceCheck() {
+        val now = System.currentTimeMillis()
+        val d = listOf(clipGate.pendingDelayMs(now), textGate.pendingDelayMs(now),
+            rightGate.pendingDelayMs(now), widthGate.pendingDelayMs(now))
+            .filter { it >= 0 }.minOrNull()
+        main.removeCallbacks(debounceTick)
+        if (d != null) main.postDelayed(debounceTick, d + 30)
+    }
     // 字幕一层闸门（集成）：岛布局一像素不动，只压显示权。
     // 页面在场只留常态 150dp；临时隐身整颗 INVISIBLE 且触摸带不吃触摸
+    /** s115统一组合判定:tempHidden||landscape||lockHidden任一成立,
+     *  三窗INVISIBLE+触摸窗NOT_TOUCHABLE;全清才VISIBLE。所有恢复路径走这里。 */
+    private fun applyVisibility() {
+        val hidden = tempHiddenNow || landscapeHidden || lockHiddenNow
+        val vis = if (hidden) View.INVISIBLE else View.VISIBLE
+        pill?.visibility = vis
+        textTouchView?.visibility = vis
+        touchView?.visibility = vis
+        touchView?.let { tv -> touchParams?.let { tp ->
+            tp.flags = if (hidden) tp.flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+                else tp.flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE.inv()
+            try { wm?.updateViewLayout(tv, tp) } catch (ignored: Exception) {}
+        } }
+        textTouchView?.let { tv -> textTouchParams?.let { tp ->
+            tp.flags = if (hidden) tp.flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+                else tp.flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE.inv()
+            try { wm?.updateViewLayout(tv, tp) } catch (ignored: Exception) {}
+        } }
+    }
+    /** update兜底:亮屏时与真实锁屏状态对账,广播漏收/常亮上锁也能纠正。 */
+    private fun syncLockFromKeyguard() {
+        val interactive = try { (svc.getSystemService(Context.POWER_SERVICE)
+            as android.os.PowerManager).isInteractive } catch (e: Exception) { true }
+        if (!interactive) { // s137息屏即撤,广播漏收也兜底
+            if (!IslandGate.lockHidden) IslandGate.setLockHidden(true, "息屏兜底")
+            return
+        }
+        val showing = LockGate.isKeyguardShowing(svc)
+        if (showing != IslandGate.lockHidden) {
+            RunLog.i("锁屏", "兜底纠正 lockHidden=" + showing + " keyguard=" + showing)
+            IslandGate.setLockHidden(showing, "update兜底")
+        }
+    }
     private val gateImpl = object : IslandGate.Impl {
         override fun onTempHidden(hidden: Boolean, why: String) {
             main.post {
                 tempHiddenNow = hidden
                 if (hidden) widthAnim?.cancel()
-                val vis = if (hidden || landscapeHidden) View.INVISIBLE else View.VISIBLE
-                textTouchView?.visibility = vis
-                pill?.visibility = vis
-                touchView?.let { tv ->
-                    tv.visibility = vis
-                    touchParams?.let { tp ->
-                        tp.flags = if (hidden) tp.flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
-                            else tp.flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE.inv()
-                        try { wm?.updateViewLayout(tv, tp) } catch (ignored: Exception) {}
-                    }
-                }
+                applyVisibility()
                 if (!hidden) update()
             }
         }
         override fun onPagePresent(present: Boolean, why: String) {
             main.post { if (present) expanded = false; update() }
+        }
+        override fun onLockHidden(hidden: Boolean, why: String) {
+            main.post {
+                lockHiddenNow = hidden
+                if (hidden) { widthAnim?.cancel(); expanded = false }
+                applyVisibility()
+                RunLog.i("锁屏", (if (hidden) "撤岛" else "恢复岛") + "(" + why + ") 通话不断、岛" +
+                    (if (hidden) "不显示" else "回来"))
+                if (!hidden) update()
+            }
+        }
+        override fun islandAttached(): Boolean {
+            val pv = pill ?: return false
+            return shown && pv.isAttachedToWindow && pv.windowToken != null &&
+                pv.width > 0 && pv.height > 0
+        }
+        override fun windowState(): String {
+            val pv = pill ?: return "岛对象在、窗还没建"
+            return "shown=" + shown + " attached=" + pv.isAttachedToWindow +
+                " token=" + (pv.windowToken != null) + " " + pv.width + "x" + pv.height +
+                " 可见=" + pv.visibility + " 隐身=" + tempHiddenNow +
+                " 右形象=" + (callAvatar?.visibility == View.VISIBLE)
+        }
+        override fun reshow(why: String) {
+            RunLog.i("系统", "重挂岛窗(" + why + ") | 之前=" + windowState())
+            show()
         }
     }
 
@@ -94,7 +159,8 @@ class IslandOverlay(private val svc: AccessibilityService) {
     // 体验保持熟悉、尊重安全区。
     private var landscapeHidden = false
     private val orientTick = object : Runnable {
-        override fun run() { applyOrientation(); main.postDelayed(this, 800) }
+        override fun run() { syncLockFromKeyguard(); applyOrientation()
+            main.postDelayed(this, 800) } // s137锁屏对账800ms一轮,解锁1s内恢复
     }
     private fun applyOrientation() {
         if (!shown || pill == null) return
@@ -104,15 +170,7 @@ class IslandOverlay(private val svc: AccessibilityService) {
         landscapeHidden = landscape
         if (landscape) {
             widthAnim?.cancel()
-            pill?.visibility = View.INVISIBLE
-            textTouchView?.visibility = View.INVISIBLE
-            touchView?.let { tv ->
-                tv.visibility = View.INVISIBLE
-                touchParams?.let { tp ->
-                    tp.flags = tp.flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
-                    try { wm?.updateViewLayout(tv, tp) } catch (ignored: Exception) {}
-                }
-            }
+            applyVisibility()
             RunLog.i("岛", "横屏岛隐身 | 屏=" + dm.widthPixels + "x" + dm.heightPixels)
         } else {
             // 回竖屏：重算挖孔中心复位，不许卡左边缘
@@ -131,15 +189,11 @@ class IslandOverlay(private val svc: AccessibilityService) {
             }
             touchParams?.let { tp ->
                 tp.x = x; tp.y = 0
-                if (!tempHiddenNow)
+                if (!tempHiddenNow && !lockHiddenNow)
                     tp.flags = tp.flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE.inv()
                 touchView?.let { try { wm?.updateViewLayout(it, tp) } catch (ignored: Exception) {} }
             }
-            if (!tempHiddenNow) {
-                pill?.visibility = View.VISIBLE
-                touchView?.visibility = View.VISIBLE
-                textTouchView?.visibility = View.VISIBLE
-            }
+            applyVisibility() // s115组合判定,锁屏里转回竖屏不复活
             RunLog.i("岛", "回竖屏岛复位居中 | 挖孔中心=" + cutCx + " x=" + x)
             update()
         }
@@ -152,7 +206,17 @@ class IslandOverlay(private val svc: AccessibilityService) {
 
     fun show() {
         main.post {
-            if (shown) { update(); return@post }
+            expanded = false // s132重挂不残留展开态
+            if (LockGate.isKeyguardShowing(svc))
+                IslandGate.setLockHidden(true, "show对账") // s137锁屏重挂也先撤
+            if (shown && gateImpl.islandAttached()) { update(); return@post }
+            if (shown) { // s136布尔说有实物没了:拆干净重挂三窗
+                RunLog.w("系统", "岛的布尔说在、窗口实物不在，我拆了重挂 | " + gateImpl.windowState())
+                listOf(pill, touchView, textTouchView).forEach { v ->
+                    if (v != null) try { wm?.removeView(v) } catch (ignored: Exception) {}
+                }
+                shown = false; pill = null; touchView = null; textTouchView = null
+            }
             try {
                 val ctx: Context = svc
                 val pillView = LinearLayout(ctx)
@@ -252,7 +316,7 @@ class IslandOverlay(private val svc: AccessibilityService) {
                 // 文字和面板那截触摸直接落到下面应用,搜索框整条能点。
                 val tv = View(ctx); touchView = tv
                 tv.isClickable = true; tv.isLongClickable = true
-                tv.contentDescription = "灵动岛：点这里开最近任务，长按唤醒"
+                tv.contentDescription = "灵动岛：点这里对话，长按唤醒"
                 tv.setOnTouchListener { _, e ->
                     if (e.actionMasked == android.view.MotionEvent.ACTION_DOWN) {
                         downRawX = e.rawX; downRawY = e.rawY
@@ -296,7 +360,7 @@ class IslandOverlay(private val svc: AccessibilityService) {
                 // 文字触摸窗：先给个名义位置，update 里按文字真实 bounds 对齐
                 val ttv = View(ctx); textTouchView = ttv
                 ttv.isClickable = true; ttv.isLongClickable = true
-                ttv.contentDescription = "岛上状态文字，点这里开最近任务面板"
+                ttv.contentDescription = "岛上状态文字，点这里开对话页对话"
                 ttv.setOnClickListener { islandMainAction(ctx) }
                 ttv.setOnLongClickListener { wakeFromIsland(ctx); true }
                 val ttp = WindowManager.LayoutParams(
@@ -315,6 +379,7 @@ class IslandOverlay(private val svc: AccessibilityService) {
                 textTouchParams = ttp
                 windowManager.addView(ttv, ttp)
                 shown = true
+                lockHiddenNow = IslandGate.lockHidden; applyVisibility()
                 IslandGate.register(gateImpl)
                 // 不自加缩放动画（跳动源），只播官网动画drawable
                 update()
@@ -331,24 +396,19 @@ class IslandOverlay(private val svc: AccessibilityService) {
         return intArrayOf(loc[0], loc[1], loc[0] + v.width, loc[1] + v.height)
     }
 
-    /** 点中间/点文字：没通话开最近任务面板；通话中回长按页（回程不许断，
-     *  这是收起不挂断的那条路，任务面板让位，记录里写清了）。 */
+    /** s117:点两形象间空白/中间文字跳对话页对话。覆盖旧定版
+     *  「点中间开对话页对话面板」——以新反馈为准,任务面板不再由岛中间打开。
+     *  分区不变:两形象真实rect+容差优先放音效,中间才进这里,不误触。 */
     private fun islandMainAction(ctx: Context) {
         if (LockGate.blocked(ctx, "岛中间/文字")) return
-        if (IslandState.inCallNow || IslandPhase.callIntent) {
-            RunLog.i("按钮", "你点了岛中间/文字，通话中回长按页")
-            expanded = false
-            if (!IslandVoiceInteractionService.showAssistant()) {
-                val i = Intent(ctx, AssistTrampolineActivity::class.java)
-                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                try { ctx.startActivity(i) } catch (e: Exception) { Log.w(TAG, "trampoline", e) }
-            }
-            update()
-        } else {
-            expanded = !expanded
-            RunLog.i("按钮", "你点了岛中间/文字，最近任务面板=" + expanded)
-            update()
+        expanded = false
+        RunLog.i("按钮", "你点了岛中间/文字,跳对话页对话(s117,不再开最近任务面板)")
+        if (!IslandVoiceInteractionService.showAssistant()) {
+            val i = Intent(ctx, AssistTrampolineActivity::class.java)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            try { ctx.startActivity(i) } catch (e: Exception) { Log.w(TAG, "trampoline", e) }
         }
+        update()
     }
 
     private fun wakeFromIsland(ctx: Context) {
@@ -364,7 +424,7 @@ class IslandOverlay(private val svc: AccessibilityService) {
         val ttv = textTouchView ?: return
         val ttp = textTouchParams ?: return
         val lv = label ?: return
-        if (tempHiddenNow || landscapeHidden || !shown) { ttv.visibility = View.INVISIBLE; return }
+        if (tempHiddenNow || landscapeHidden || lockHiddenNow || !shown) { ttv.visibility = View.INVISIBLE; return }
         if (lv.width <= 0 || lv.height <= 0) return
         val loc = IntArray(2); lv.getLocationOnScreen(loc)
         val w = minOf(dp(150), lv.width + dp(16))
@@ -378,7 +438,10 @@ class IslandOverlay(private val svc: AccessibilityService) {
 
     fun update() {
         main.post {
+            syncLockFromKeyguard() // s115兜底,锁着三窗保持撤下
             if (!shown || pill == null) return@post
+            lockHiddenNow = IslandGate.lockHidden || LockGate.isKeyguardShowing(svc)
+            if (lockHiddenNow) { expanded = false; applyVisibility() } // s137三窗INVISIBLE+NOT_TOUCHABLE
             // 同存在:左=状态素材(官方状态词只驱动切换),右=通话全身素材。
             // 都是本地原文件硬解循环;死页/空状态停在最后真素材,不跳兜底图。
             val avatarView = avatar
@@ -397,9 +460,14 @@ class IslandOverlay(private val svc: AccessibilityService) {
             // 岛左站着发呆)。页面 sha 跟状态词不打架时仍以页面身份为准
             val byPage = if ((byPageRaw == AvatarClip.IDLE || byPageRaw == AvatarClip.CALL) &&
                     byWord != null && byWord != AvatarClip.IDLE) null else byPageRaw
-            if (!statusFresh && !snap.inCall) avatarView?.setClip(AvatarClip.IDLE)
-            else if (byPage != null) avatarView?.setClip(byPage, IslandState.pageAvPhaseMs)
-            else avatarView?.setClip(byWord ?: AvatarClip.IDLE)
+            val wantClip = when {
+                !statusFresh && !snap.inCall -> AvatarClip.IDLE
+                byPage != null -> byPage
+                else -> byWord ?: AvatarClip.IDLE
+            }
+            val shownClip = clipGate.offer(wantClip, System.currentTimeMillis())
+            avatarView?.setClip(shownClip,
+                if (shownClip == wantClip && byPage != null) IslandState.pageAvPhaseMs else 0)
             // 忙碌词还新鲜就预约到点复查：90 秒没新值，岛自己回常态，
             // 不指望页面再推一次（那次推送正是可能永远不来的东西）
             main.removeCallbacks(statusExpiryTick)
@@ -413,7 +481,8 @@ class IslandOverlay(private val svc: AccessibilityService) {
             val screenOn = try { (svc.getSystemService(Context.POWER_SERVICE) as android.os.PowerManager).isInteractive } catch (e: Exception) { true }
             avatarView?.setActive(screenOn)
             val callView = callAvatar
-            val showCall = snap.inCall
+            val showCall = rightGate.offer(true,
+                System.currentTimeMillis()) // s132双形象常驻,不随callActive撤右形象
             if (callView != null) {
                 if (showCall) {
                     callView.setClip(AvatarClip.CALL)
@@ -424,7 +493,8 @@ class IslandOverlay(private val svc: AccessibilityService) {
             val coexist = "inCall=" + IslandState.inCallNow + " left=" + AvatarAssets.clipOf(stateText) +
                 " pageClip=" + byPage + "/" + byPageRaw + " sha=" + IslandState.pageAvSha.take(8) + " right=" + showCall
             if (coexist != lastCoexistLog) { lastCoexistLog = coexist; Log.i(TAG, "coexist " + coexist) }
-            val t = snap.statusText // 官网状态过过期规矩后的那一句，旧值到点退回「助手」
+            val t = textGate.offer(snap.statusText, System.currentTimeMillis())
+            // 官网状态过过期规矩后的那一句，旧值到点退回「助手」;s130文字800ms去抖
             val labelView = label
             if (labelView != null && t != labelView.text.toString())
                 labelView.text = t
@@ -488,7 +558,10 @@ class IslandOverlay(private val svc: AccessibilityService) {
             // 任务面板居中长状:展开240dp宽居中对挖孔,收起150dp;字幕320dp优先
             val wp = winParams; val wmm = wm; val pv = pill
             if (wp != null && wmm != null && pv != null) {
-                val wantW = dp(if (!mayExpand) 150 else if (captionOn) 320 else if (expanded) 240 else 150)
+                if (!mayExpand) expanded = false // s132 expanded不残留
+                val wantW = widthGate.offer(
+                    dp(if (!mayExpand) 150 else if (captionOn) 320 else if (expanded) 240 else 150),
+                    System.currentTimeMillis()) // s132形态稳定600ms才切
                 pv.setPadding(dp(4), dp(if (expanded && mayExpand && !captionOn) 18 else 6), dp(4), dp(3))
                 if (wp.width != wantW && widthAnim?.isRunning != true) {
                     wp.x = cutCxStored - svc.resources.displayMetrics.widthPixels / 2
@@ -515,6 +588,7 @@ class IslandOverlay(private val svc: AccessibilityService) {
                     try { wmm.updateViewLayout(tv2, tp2) } catch (ignored: Exception) {}
                 }
             }
+            scheduleDebounceCheck() // s129待切值成熟时复查,不等下一次推送
             pill?.post { alignTextTouch() }   // 布局落定再对齐文字触摸窗
         }
     }
@@ -542,6 +616,7 @@ class IslandOverlay(private val svc: AccessibilityService) {
         } catch (e: Exception) { Log.w(TAG, "open app", e) }
     }
     fun hide() {
+        expanded = false; captionOn = false // s132销毁不残留形态
         main.removeCallbacks(orientTick)
         landscapeHidden = false
         IslandGate.unregister(gateImpl)

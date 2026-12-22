@@ -106,7 +106,18 @@ object WebDownload {
         catch (ignored: Exception) {}
         installReceiver(ctx)
         wv.setDownloadListener { url, ua, cd, mime, _ ->
-            val name = sanitize(URLUtil.guessFileName(url, cd, mime))
+            handle(ctx, wv, url, ua, sanitize(URLUtil.guessFileName(url, cd, mime)), mime)
+        }
+    }
+
+    /** s144 长按页文件卡点按：与网页点下载同一条通道，不另造。 */
+    fun download(ctx: Context, wv: WebView, url: String, name: String) {
+        handle(ctx, wv, url, wv.settings.userAgentString,
+            sanitize(name.ifBlank { URLUtil.guessFileName(url, null, null) }), null)
+    }
+
+    private fun handle(ctx: Context, wv: WebView, url: String, ua: String?,
+                       name: String, mime: String?) {
             RunLog.i("下载", "点下载 name=" + name + " mime=" + mime +
                 " scheme=" + url.substringBefore(':'))
             if (url.startsWith("blob:") || url.startsWith("data:")) {
@@ -132,7 +143,6 @@ object WebDownload {
                 RunLog.w("下载", "不认的下载地址 scheme=" + url.substringBefore(':'))
                 toast(ctx, "这个下载链接我不认（" + url.substringBefore(':') + "），没下成")
             }
-        }
     }
 
     private fun enqueueSystem(ctx: Context, url: String, ua: String?,

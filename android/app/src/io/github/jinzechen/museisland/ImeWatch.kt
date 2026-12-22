@@ -15,18 +15,24 @@ import android.view.accessibility.AccessibilityWindowInfo
 object ImeWatch {
     @Volatile var heightPx = 0
         private set
+    /** s113:任一输入法窗存在(含悬浮键盘/语音面板/候选条)就算键盘在场,
+     *  让麦判定用它,不再只认贴底>80dp——语音面板变矮不许判成落下抢麦。 */
+    @Volatile var anyImeWindow = false
+        private set
     val listeners = java.util.concurrent.CopyOnWriteArrayList<(Int) -> Unit>()
 
     fun update(windows: List<AccessibilityWindowInfo>, screenH: Int) {
-        var h = 0
+        var h = 0; var any = false
         for (w in windows) {
             if (w.type != AccessibilityWindowInfo.TYPE_INPUT_METHOD) continue
+            any = true
             val r = Rect(); w.getBoundsInScreen(r)
             // 只认贴底的键盘窗；悬浮小键盘/候选条不算整键盘
             if (r.height() > 0 && screenH > 0 && r.bottom >= screenH - 4)
                 h = maxOf(h, r.height())
         }
-        if (h != heightPx) {
+        val anyChanged = any != anyImeWindow; anyImeWindow = any
+        if (h != heightPx || anyChanged) {
             heightPx = h
             RunLog.i("键盘", "IME窗高=" + h + "px（无障碍窗口表）")
             for (l in listeners) try { l(h) } catch (ignored: Exception) {}

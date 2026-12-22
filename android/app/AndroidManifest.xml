@@ -4,8 +4,8 @@
      没有进开源版,所以这里也没有签名级权限和 xposed 元数据。 -->
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="io.github.jinzechen.museisland"
-    android:versionCode="14"
-    android:versionName="0.3.2">
+    android:versionCode="17"
+    android:versionName="0.3.5">
     <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="34"/>
     <!-- 麦克风:语音通话要用;持续录音是默认关的可选项,打开才用同一权限 -->
     <uses-permission android:name="android.permission.RECORD_AUDIO"/>
@@ -59,16 +59,7 @@
         <service android:name=".AssistantSessionService"
             android:exported="true"
             android:permission="android.permission.BIND_VOICE_INTERACTION"/>
-        <service android:name=".IslandRecognitionService"
-            android:label="Muse Island 语音识别"
-            android:exported="true">
-            <meta-data android:name="android.speech"
-                android:resource="@xml/recognition_service"/>
-            <intent-filter>
-                <action android:name="android.speech.RecognitionService"/>
-                <category android:name="android.intent.category.DEFAULT"/>
-            </intent-filter>
-        </service>
+        <!-- s113:识别服务类保留但不声明,恒报错的假服务不让系统发现 -->
         <activity android:name=".WebCapsuleActivity" android:exported="false"
             android:label="网页登录"/>
         <!-- 透明跳板 + ACTION_ASSIST 兜底:拿到焦点再触发会话 -->

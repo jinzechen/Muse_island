@@ -41,7 +41,15 @@ var AC0=window.AudioContext||window.webkitAudioContext;if(!AC0)return null;var c
 try{var cs=c0.createConstantSource();cs.offset.value=0;var g0=c0.createGain();g0.gain.value=0;cs.connect(g0);g0.connect(c0.destination);cs.start();}catch(e){}
 var r1=c0.resume();if(r1&&r1.catch)r1.catch(function(){});R('call audio ctx precreated state='+c0.state+' sr='+c0.sampleRate);return c0;}catch(e){R('ctx precreate err '+e);return null;}};
 if(navigator.mediaDevices&&navigator.mediaDevices.getUserMedia){var og=navigator.mediaDevices.getUserMedia.bind(navigator.mediaDevices);
-navigator.mediaDevices.getUserMedia=function(c){R('gum req '+JSON.stringify(c).slice(0,160));window.__miEnsureCtx();
+navigator.mediaDevices.getUserMedia=function(c){
+   window.__miOrigConstraints=c;
+   if(window.__miMicYielded){ // s113让行期gUM排队,防官网抢麦
+    return new Promise(function(res,rej){var n=0;var iv=setInterval(function(){
+     if(!window.__miMicYielded){clearInterval(iv);
+      navigator.mediaDevices.getUserMedia(c).then(res,rej);}
+     else if(++n>100){clearInterval(iv);rej(new Error('mic-yielded-timeout'));}
+    },100);});
+   }R('gum req '+JSON.stringify(c).slice(0,160));window.__miEnsureCtx();
 var wait=Math.max(0,700-(Date.now()-(window.__miCtxAt||0)));R('gum hold '+wait+'ms for media stream');
 return new Promise(function(res){setTimeout(res,wait);}).then(function(){return og(c);}).then(function(st){R('gum ok tracks='+st.getTracks().map(function(t){return t.kind+':'+t.readyState+':'+t.muted;}).join(','));return st;},
 function(e){R('gum fail '+(e&&e.name)+':'+(e&&e.message));throw e;});};}
@@ -299,6 +307,14 @@ try{
  if(navigator.mediaDevices&&navigator.mediaDevices.getUserMedia){
   var __og=navigator.mediaDevices.getUserMedia.bind(navigator.mediaDevices);
   navigator.mediaDevices.getUserMedia=function(c){
+   window.__miOrigConstraints=c;
+   if(window.__miMicYielded){ // s113让行期gUM排队,防官网抢麦
+    return new Promise(function(res,rej){var n=0;var iv=setInterval(function(){
+     if(!window.__miMicYielded){clearInterval(iv);
+      navigator.mediaDevices.getUserMedia(c).then(res,rej);}
+     else if(++n>100){clearInterval(iv);rej(new Error('mic-yielded-timeout'));}
+    },100);});
+   }
    return __og(c).then(function(st){
     try{
      window.__miMicTracks=st.getAudioTracks();
@@ -445,14 +461,17 @@ __lvlLog('bridge installed interval=33ms');
   }
   if(!window.__miMicYielded)return 'ok=1 not-yielded';
   window.__miMicYielded=0;
-  return navigator.mediaDevices.getUserMedia({audio:true}).then(function(st){
+  window.__miMicYielding=1;
+  return navigator.mediaDevices.getUserMedia(window.__miOrigConstraints||{audio:true}).then(function(st){
    var t=st.getAudioTracks()[0];
    window.__miMicTracks=[t];window.__miMicStream=st;
    t.enabled=!($hold||$muted);
    var ps=(window.__miYieldSenders||[]).map(function(sn){
      return sn.replaceTrack(t).catch(function(e){return 'err '+e;});});
    if(window.__miEnsureMicAn)window.__miEnsureMicAn('keyboard-yield-resume');
-   return Promise.all(ps).then(function(r){return 'ok=1 resumed '+r.join(',');});
+   return Promise.all(ps).then(function(r){
+    var bad=r.filter(function(x){return String(x).indexOf('err')===0;});
+    return 'ok='+(bad.length?0:1)+' resumed '+r.join(',');});
   }).catch(function(e){return 'ok=0 resume-failed '+e;});
  }catch(e){return 'ok=0 err '+e;}
 })()
@@ -475,6 +494,11 @@ try{
   window.__miMicSrc=null;window.__miMicAn=null;window.__miMicAnTrackId='';}
  if(window.__miCtx&&window.__miCtx.state==='running'){
   var sp=window.__miCtx.suspend();if(sp&&sp.catch)sp.catch(function(){});}
+ try{var seen={},all=[];var addT=function(t){if(t&&t.kind==='audio'&&!seen[t.id]){seen[t.id]=1;all.push(t);}};
+  (window.__miMicTracks||[]).forEach(addT);
+  if(window.__miMicStream)window.__miMicStream.getAudioTracks().forEach(addT);
+  all.forEach(function(t){try{t.stop();}catch(e){}});
+  window.__miMicTracks=[];window.__miMicStream=null;}catch(e){}
  window.__miRoute='none';
 }catch(e){}
 """

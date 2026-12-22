@@ -181,7 +181,8 @@ class WebCapsule private constructor(c: Context) {
                 // 划后台/杀进程后守护拉回:通话意图落盘过且10分钟内,自动重拨接上
                 try {
                     val sp = ctx.getSharedPreferences("call_intent_persist", 0)
-                    if (sp.getBoolean("want", false) &&
+                    if (AppPrefs.autoCall(ctx) && sp.getBoolean("want", false) && // s118关自动通话不擅自重拨
+                        
                         System.currentTimeMillis() - sp.getLong("at", 0) < 600_000) {
                         RunLog.i("通话", "进程被杀后拉回,通话意图还在,自动重拨")
                         main.postDelayed({ if (!IslandState.inCallNow) clickCall() }, 3000)
@@ -198,8 +199,8 @@ class WebCapsule private constructor(c: Context) {
                         inCall = IslandState.inCallNow,
                         dialing = callActive() && !IslandState.inCallNow)   // 拨号中途不注入
                     override fun wakePage(why: String, cb: (String) -> Unit) =
-                        wakeOffscreen(why, cb)
-                    override fun pageWorkDone(why: String) = shortenWake(why)
+                        wakeForSend(why, cb) // s114发送租约露出硬等证据
+                    override fun pageWorkDone(why: String) { restoreSendLease(why = why); shortenWake(why) }
                     override fun eval(js: String, cb: (String?) -> Unit) {
                         main.post {
                             val w = web
@@ -213,11 +214,13 @@ class WebCapsule private constructor(c: Context) {
                         }
                     }
                 })
-                // 音量键归系统（上游 v38 定：别改系统音量设置）：一个键都
-                // 不吃、不调任何一路，音量条和实际音量由系统自己同步。
-                // 苹果 HIG playing-audio.md：系统音量统管最终输出。
+                // s113与上游私人版同步:网页窗共用 VolumeKeys,只在通话里接,
+                // 调实际出声那路;通话外放行归系统。屏外 NOT_FOCUSABLE
+                // 时键到不了这儿,归会话窗 onKeyDown 管。
                 wv.setOnKeyListener { _, keyCode, ev ->
-                    if (keyCode == android.view.KeyEvent.KEYCODE_BACK && borrowed) {
+                    if (VolumeKeys.handle(ctx, ev, "网页")) {
+                        true
+                    } else if (keyCode == android.view.KeyEvent.KEYCODE_BACK && borrowed) {
                         // 网页悬浮窗拿着焦点，返回键到不了会话。文字出口删了，
                         // 返回和边缘手势是回长按页的两条路
                         if (ev.action == android.view.KeyEvent.ACTION_UP) {
@@ -267,6 +270,10 @@ class WebCapsule private constructor(c: Context) {
                     override fun onPermissionRequest(request: PermissionRequest) {
                         // 官网通话要麦克风：APP 已有录音权限时直接授予网页
                         try {
+                            val host = request.origin?.host ?: ""
+                            if (!(host == "muse.ai" || host.endsWith(".muse.ai"))) {
+                                request.deny(); RunLog.w("网页","非官网origin要媒体权限,拒了 host="+host); return
+                            }
                             val want = request.resources.filter {
                                 it == PermissionRequest.RESOURCE_AUDIO_CAPTURE ||
                                 it == PermissionRequest.RESOURCE_VIDEO_CAPTURE
@@ -429,13 +436,29 @@ class WebCapsule private constructor(c: Context) {
         } catch (e: Exception) { Log.w(TAG, "release audio", e) }
     }
 
-    private var audioWatchdogStarted=false
+    private var audioWatchdog: Runnable? = null
+    private var audioWatchdogUntil = 0L
+    /** s113所有权:只有本进程真在通话/拨号/刚挂断收尾期才掰模式;
+     *  闲置时别的VoIP(微信/QQ)通信态绝不碰。watchdog到期自停,不常驻。 */
     private fun maintainAudioMode() {
-        if(!audioWatchdogStarted){audioWatchdogStarted=true; val r=object:Runnable{override fun run(){releaseAudioChannel("watchdog250ms"); main.postDelayed(this,250)}}; main.postDelayed(r,250)} // v51:250ms守媒体路防全局污染
-        // 不再周期 setSpeakerphoneOn/setCommunicationDevice 重申通信态。
-        // 轮询每轮只查模式：被顶成通信态就放回媒体路（通话中也一样，
-        // 下行是预建 MEDIA 流，不靠通信模式出声）。
-        releaseAudioChannel(if (IslandState.inCallNow) "通话中保媒体路" else "通话外释放")
+        val active = IslandState.inCallNow || callActive() || IslandPhase.callIntent
+        VolumeKeys.callActive = active
+        if (active) audioWatchdogUntil = System.currentTimeMillis() + 15_000
+        if (audioWatchdog == null && System.currentTimeMillis() < audioWatchdogUntil) {
+            val r = object : Runnable { override fun run() {
+                val act = IslandState.inCallNow || callActive() || IslandPhase.callIntent
+                VolumeKeys.callActive = act
+                if (act) { audioWatchdogUntil = System.currentTimeMillis() + 15_000
+                    releaseAudioChannel("watchdog250ms-本进程通话") }
+                else if (System.currentTimeMillis() < audioWatchdogUntil)
+                    releaseAudioChannel("watchdog收尾复查")
+                if (System.currentTimeMillis() < audioWatchdogUntil) main.postDelayed(this, 250)
+                else { audioWatchdog = null; VolumeKeys.callActive = false
+                    RunLog.i("通话", "音量watchdog停了(通话结束+收尾期满,不常驻不误伤别家VoIP)") }
+            } }
+            audioWatchdog = r; main.postDelayed(r, 250)
+        }
+        if (active) releaseAudioChannel("通话中保媒体路")
     }
 
     /** 页面死了(5xx/网络错/错误页文本/长空):先撤下屏(用户永远看不到灰错误页),
@@ -513,6 +536,17 @@ class WebCapsule private constructor(c: Context) {
             RunLog.w("网页", "拦下一条通话中的重载请求（" + why + "），通话期间页面不许动")
             return
         }
+        // s116队列非空默认禁重载;但页面已判死或UNKNOWN超龄时允许逃生,
+        // 不被队列永久挡死(判死页发不出、未知条目重载后先对账不重发)
+        val pageDead = !healthy && healthReason !in setOf("loading", "ok",
+            "call-recovering", "rebuilding")
+        if (SendQueue.pendingBlocksReload(pageDead)) {
+            RunLog.w("网页", "队列还有没送达的,重载推迟（" + why + " 健康=" + healthReason + "）")
+            main.postDelayed({ reloadNow(why + "-队列清后") }, 8000); return
+        }
+        if (SendQueue.hasPendingWork())
+            RunLog.w("网页", "重载逃生放行（" + why + " 健康=" + healthReason +
+                " 判死=" + pageDead + "）,队列条目保留、未知先对账")
         val wv = web ?: return
         // 时间戳先记,点亮那一两秒里别的调用方别再排一条重载
         loadingSince = System.currentTimeMillis(); emptySince = 0L
@@ -612,6 +646,19 @@ class WebCapsule private constructor(c: Context) {
     }
 
     /** 用户点「立刻再试一次」：失败后是新一轮；还在拨就别傻等，立刻换下一招。 */
+    /** s144 文件卡点按下载：复用 WebDownload 通道落 Download。 */
+    fun downloadFile(name: String, url: String) {
+        main.post {
+            val wv = web
+            if (wv == null) {
+                RunLog.w("下载", "文件卡点按时网页不在，下载没起成")
+                try { android.widget.Toast.makeText(ctx,
+                    "网页还没准备好，这个文件暂时下不了", android.widget.Toast.LENGTH_LONG).show()
+                } catch (ignored: Exception) {}
+            } else WebDownload.download(ctx, wv, url, name)
+        }
+    }
+
     fun retryNow() {
         main.post {
             RunLog.i("通话", "你点了立刻再试一次 | 阶段=" + callStage + " 健康=" + healthReason)
@@ -875,6 +922,13 @@ class WebCapsule private constructor(c: Context) {
     // B 套通话坞常驻底部（14+78+8dp，键盘起来跟着走）。Session 在 insets
     // 监听里把这个数喂进来，网页卡内缩到坞上方，不然坞正好压官网输入框。
     @Volatile private var webBottomInsetPx = 0
+    @Volatile private var webSafeLeftPx = 0
+    @Volatile private var webSafeRightPx = 0
+    fun setWebSafeInsets(left: Int, right: Int) {
+        if (left == webSafeLeftPx && right == webSafeRightPx) return
+        webSafeLeftPx = left; webSafeRightPx = right
+        if (borrowed) main.post { if (borrowed) layoutCard() }
+    }
     @Volatile private var lastFrameAt = 0L
     @Volatile private var cardW = 0
     @Volatile private var cardH = 0
@@ -927,7 +981,8 @@ class WebCapsule private constructor(c: Context) {
         // 选字的浮动复制条也挂不上。会话侧网页态让出焦点
         // （AssistantSession.setSessionFocusable），这里把模式写死：
         // ADJUST_NOTHING 不平移不缩放，避让靠 insets 手工内缩。
-        val p = WindowManager.LayoutParams(real.x, h,
+        val cardWidth = (real.x - webSafeLeftPx - webSafeRightPx).coerceAtLeast((160 * dm.density).toInt())
+        val p = WindowManager.LayoutParams(cardWidth, h,
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
             WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
                 WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,
@@ -935,8 +990,8 @@ class WebCapsule private constructor(c: Context) {
         p.softInputMode = WindowManager.LayoutParams.SOFT_INPUT_ADJUST_NOTHING or
             WindowManager.LayoutParams.SOFT_INPUT_STATE_UNSPECIFIED
         p.gravity = Gravity.TOP or Gravity.START
-        p.x = 0; p.y = top; p.alpha = 1f
-        cardW = real.x; cardH = h
+        p.x = webSafeLeftPx; p.y = top; p.alpha = 1f // s112左右安全区(挖孔)
+        cardW = cardWidth; cardH = h
         predictiveReset()
         wv.alpha = 1f; wv.visibility = View.VISIBLE; wv.layoutParams = p
         wm.updateViewLayout(wv, p)
@@ -1334,6 +1389,122 @@ class WebCapsule private constructor(c: Context) {
     private fun releaseCallWake() {
         val cap = System.currentTimeMillis() + 6_000
         if (callWakeUntil > cap) callWakeUntil = cap
+    }
+
+
+    @Volatile private var sendLeaseActive = false
+    @Volatile private var sendLeaseGen = 0        // s114租约代次:旧回调不许恢复新租约
+    @Volatile private var sendLeaseOwner = ""     // 租约主人(send:<id>/clear-attach)
+    /** s114发送租约露出:窗挪屏内(先alpha0.01不可触可聚焦),硬等
+     *  visible+hasFocus+(composer或entry)证据(探针复用SendJs判定);
+     *  900ms还hidden才降级alpha=1短暂真露出并明说,visible但没框
+     *  不闪屏。所有失败/超时退出统一恢复租约;就绪才把租约交给
+     *  发送流程,收工由pageWorkDone按主人恢复。等不到不盲注。 */
+    private fun wakeForSend(why: String, cb: (String) -> Unit) {
+        main.post {
+            val wv = web; if (wv == null) { cb("send-not-ready:no-webview"); return@post }
+            wakeUntil = System.currentTimeMillis() + 50_000; wakeWhy = why
+            val gen = ++sendLeaseGen
+            val t0 = System.currentTimeMillis(); var done = false; var focusRequested = false
+            fun finish(msg: String, restore: Boolean) {
+                if (!done) { done = true; if (restore) restoreSendLease(gen, why); cb(msg) }
+            }
+            // 探针回调永不回来(页面主线程卡死)也要退出并恢复,不留全alpha窗抢焦点
+            main.postDelayed({
+                if (!done) { RunLog.w("发送", "发送租约探针4秒没回话,恢复租约不盲注")
+                    finish("send-not-ready:probe-timeout", restore = true) }
+            }, 4000)
+            fun probe(stage: String, n: Int) {
+                if (done) return
+                wv.evaluateJavascript(SendJs.LEASE_PROBE_JS) { v ->
+                    if (!done) {
+                    val r = jsString(v)
+                    when {
+                        r.startsWith("visible") && r.contains("focus=true") &&
+                            (r.contains("composer=yes") || r.contains("entry=yes")) ->
+                            finish("send-ready " + stage + " " + r + " 用了" +
+                                (System.currentTimeMillis() - t0) + "ms", restore = false)
+                        System.currentTimeMillis() - t0 > 3500 -> {
+                            RunLog.w("发送", "发送租约等满3.5秒没就绪,恢复租约不盲注: " + r)
+                            finish("send-not-ready:" + r, restore = true)
+                        }
+                        stage == "低alpha" && System.currentTimeMillis() - t0 > 900 &&
+                            !borrowed && r.startsWith("hidden") && gen == sendLeaseGen -> {
+                            try { val lp = wv.layoutParams as WindowManager.LayoutParams
+                                lp.alpha = 1f; wv.alpha = 1f
+                                (ctx.getSystemService(Context.WINDOW_SERVICE) as WindowManager)
+                                    .updateViewLayout(wv, lp) } catch (ignored: Exception) {}
+                            RunLog.w("发送", "低alpha露出仍hidden,降级短暂真露出等证据(明说,不盲注) " + r)
+                            main.postDelayed({ probe("真露出", n + 1) }, 250)
+                        }
+                        else -> {
+                            if (!borrowed && !focusRequested && r.startsWith("visible") &&
+                                !r.contains("focus=true") &&
+                                System.currentTimeMillis() - t0 > 900) {
+                                focusRequested = true
+                                try { wv.requestFocus() } catch (ignored: Exception) {}
+                                RunLog.i("发送", "租约露出900ms页面还没focus,这才请求一次焦点")
+                            }
+                            main.postDelayed({ probe(stage, n + 1) }, 200)
+                        }
+                    }
+                    }
+                }
+            }
+            if (borrowed) { probe("网页在场", 0); return@post }
+            try {
+                val wm = ctx.getSystemService(Context.WINDOW_SERVICE) as WindowManager
+                val dm = ctx.resources.displayMetrics
+                val w = if (cardW > 0) cardW else dm.widthPixels
+                val h = if (cardH > 0) cardH else (800 * dm.density).toInt()
+                val lp = WindowManager.LayoutParams(w, h,
+                    WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                    WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                        WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+                    PixelFormat.TRANSLUCENT)
+                lp.gravity = Gravity.TOP or Gravity.START
+                lp.x = webSafeLeftPx; lp.y = (92 * dm.density).toInt(); lp.alpha = 0.01f
+                wv.alpha = 0.01f; wv.visibility = View.VISIBLE; wv.layoutParams = lp
+                wm.updateViewLayout(wv, lp); sendLeaseActive = true; sendLeaseOwner = why
+                try { wv.onResume(); wv.resumeTimers() } catch (ignored: Exception) {}
+                // s12租约露出不抢焦点:先等窗自己拿到focus,900ms还没有才请求一次
+                RunLog.i("发送", "发送租约露出(屏内低alpha不可触) why=" + why + " gen=" + gen)
+            } catch (e: Exception) {
+                // 露出半路抛错也可能已挪窗:按本代租约统一恢复再回报
+                sendLeaseActive = true; sendLeaseOwner = why
+                finish("send-not-ready:lease-" + e.message, restore = true); return@post }
+            main.postDelayed({ probe("低alpha", 0) }, 150)
+        }
+    }
+    fun sendLeaseActiveNow(): Boolean = sendLeaseActive // s12会话布局冻结判定
+
+    /** 统一恢复:代次/主人对不上说明是旧流程收工,不许动新租约的窗。 */
+    private fun restoreSendLease(gen: Int? = null, why: String = "") {
+        if (gen != null && gen != sendLeaseGen) {
+            RunLog.i("发送", "旧代租约恢复跳过 gen=" + gen + " 现=" + sendLeaseGen); return }
+        val ownerId = sendLeaseOwner.substringAfter(':', "")
+        val whyId = why.substringAfter(':', "")
+        if (sendLeaseActive && ownerId.isNotEmpty() && whyId.isNotEmpty() && ownerId != whyId) {
+            RunLog.i("发送", "租约主人对不上不恢复 owner=" + sendLeaseOwner + " why=" + why); return }
+        if (!sendLeaseActive || borrowed) { sendLeaseActive = false; sendLeaseOwner = ""; return }
+        sendLeaseActive = false; sendLeaseOwner = ""
+        val wv = web ?: return
+        try {
+            val wm = ctx.getSystemService(Context.WINDOW_SERVICE) as WindowManager
+            val d = ctx.resources.displayMetrics.density
+            val w = if (cardW > 0) cardW else (412 * d).toInt()
+            val h = if (cardH > 0) cardH else (800 * d).toInt()
+            val lp = WindowManager.LayoutParams(w, h,
+                WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                    WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                    WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS or
+                    WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+                PixelFormat.TRANSLUCENT)
+            lp.gravity = Gravity.TOP or Gravity.START; lp.x = -w - 4; lp.y = 0; lp.alpha = 0.01f
+            wv.alpha = 0.01f; wv.layoutParams = lp; wm.updateViewLayout(wv, lp)
+            RunLog.i("发送", "发送租约退回屏外,焦点还给长按页")
+        } catch (e: Exception) { RunLog.w("发送", "发送租约恢复失败:" + e.message) }
     }
 
     private fun wakeOffscreen(why: String, cb: (String) -> Unit, protectedMs: Long = 0) {
@@ -1771,14 +1942,21 @@ class WebCapsule private constructor(c: Context) {
      */
     /** 键盘起落让麦：只在真通话时动页面麦轨，没通话什么都不做。 */
     fun micYieldForKeyboard(keyboardUp: Boolean) {
-        if (!IslandState.inCallNow && !callActive()) return
+        // s113僵尸轨也停:不在通话也执行,页面没麦轨时JS回ok=1 no-tracks
         main.post {
             val wv = web ?: return@post
-            wv.evaluateJavascript(
-                CallJs.micYieldJs(keyboardUp, IslandPhase.holdOn, IslandPhase.micMuted)) { v ->
-                RunLog.i("键盘", "通话麦" + (if (keyboardUp) "让给输入法" else "接回") +
-                    " 结果 " + jsString(v).take(200))
+            fun once(n: Int) {
+                wv.evaluateJavascript(
+                    CallJs.micYieldJs(keyboardUp, IslandPhase.holdOn, IslandPhase.micMuted)) { v ->
+                    val r = jsString(v)
+                    RunLog.i("键盘", "页面麦" + (if (keyboardUp) "让给输入法" else "接回") +
+                        " 结果 " + r.take(200))
+                    if (!r.contains("ok=1") && n < 2) main.postDelayed({ once(n + 1) }, 600)
+                    else if (!r.contains("ok=1"))
+                        RunLog.w("键盘", "页面麦让行/接回三次没成,明说不装: " + r.take(200))
+                }
             }
+            once(0)
         }
     }
 
@@ -1911,7 +2089,10 @@ class WebCapsule private constructor(c: Context) {
                 RunLog.w("通话", "挂断 6 秒了页面还没回到可拨状态（健康=" + healthReason +
                     "），我拍张探针" + if (borrowed) "，网页卡开着我不动它" else "并重载修好它")
                 DiagProbe.run(web, "挂断后没回到可拨")
-                if (!borrowed) { healthy = false; healthReason = "post-hangup"; reloadNow("post-hangup") }
+                if (!borrowed && SendQueue.pendingBlocksReload(false)) {
+                    RunLog.w("通话", "挂断后页面没回可拨,但队列还有活,重载推迟不掐发送(UNKNOWN超龄会放行)")
+                    main.postDelayed({ schedulePostHangupCheck() }, 8000)
+                } else if (!borrowed) { healthy = false; healthReason = "post-hangup"; reloadNow("post-hangup") }
             } else RunLog.i("通话", "挂断后页面回到可拨状态了，下次长按能直接拨")
         }, 6000)
     }
@@ -2042,6 +2223,7 @@ class WebCapsule private constructor(c: Context) {
                             escalate("点完之后通话钮冒出上次错误", callGen)
                         }
                         val route = o.optString("route", "")
+                        if (route.isNotEmpty()) VolumeKeys.route = route // 音量键调哪路看实际出声的链
                         if (route.isNotEmpty() && netSeen.add("route " + route))
                             Log.i(TAG, "audio route=" + route + " inCall=" + inCall)
                         maintainAudioMode() // 模式和路由一处管：扬声器媒体声道，被顶回去再切
@@ -2267,6 +2449,12 @@ class WebCapsule private constructor(c: Context) {
             IslandState.postCaption(id, text, speaking)
         }
 
+        /** s144 网页消息里的文件清单，只进内存，日志只记个数。 */
+        @android.webkit.JavascriptInterface
+        fun captionFiles(id: String, json: String) {
+            IslandState.postCaptionFiles(id, json)
+        }
+
         @android.webkit.JavascriptInterface
         fun captionDiag(line: String) {
             Log.i(TAG, "caption-diag " + line)
@@ -2291,6 +2479,63 @@ class WebCapsule private constructor(c: Context) {
 
         @android.webkit.JavascriptInterface
         fun sendAttempt(id: String, json: String) { SendQueue.bridgeAttempt(id, json) }
+        /** s114原生触摸:JS给相对分数,原生乘WebView宽高dispatch真触摸。同步等主线程做完。 */
+        @android.webkit.JavascriptInterface
+        fun nativeTap(xFrac: Double, yFrac: Double): String {
+            val latch = java.util.concurrent.CountDownLatch(1); var out = "ok=0"
+            main.post { try { val wv = web
+                if (wv != null && wv.width > 0) {
+                    val x = (xFrac * wv.width).toFloat(); val y = (yFrac * wv.height).toFloat()
+                    val now = android.os.SystemClock.uptimeMillis()
+                    val d = android.view.MotionEvent.obtain(now, now, android.view.MotionEvent.ACTION_DOWN, x, y, 0)
+                    wv.dispatchTouchEvent(d); d.recycle()
+                    val u = android.view.MotionEvent.obtain(now, now + 60, android.view.MotionEvent.ACTION_UP, x, y, 0)
+                    wv.dispatchTouchEvent(u); u.recycle(); out = "ok=1 native-tap"
+                } } catch (e: Exception) { out = "ok=0 " + e.message }
+                latch.countDown() }
+            latch.await(2, java.util.concurrent.TimeUnit.SECONDS); return out
+        }
+        /** s114剪贴板粘贴:原剪贴板先存后恢复+敏感标记,KEYCODE_PASTE真粘。 */
+        @android.webkit.JavascriptInterface
+        fun nativePaste(text: String): String {
+            val latch = java.util.concurrent.CountDownLatch(1); var out = "ok=0"
+            main.post { try { val wv = web
+                if (wv == null) { out = "ok=0 no-webview"; latch.countDown(); return@post }
+                val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
+                val old = cm.primaryClip
+                val clip = android.content.ClipData.newPlainText("send", text)
+                if (android.os.Build.VERSION.SDK_INT >= 33) clip.description.extras =
+                    android.os.PersistableBundle().apply {
+                        putBoolean(android.content.ClipDescription.EXTRA_IS_SENSITIVE, true) }
+                cm.setPrimaryClip(clip); wv.requestFocus()
+                val now = android.os.SystemClock.uptimeMillis()
+                wv.dispatchKeyEvent(android.view.KeyEvent(now, now, android.view.KeyEvent.ACTION_DOWN, android.view.KeyEvent.KEYCODE_PASTE, 0))
+                wv.dispatchKeyEvent(android.view.KeyEvent(now, now + 40, android.view.KeyEvent.ACTION_UP, android.view.KeyEvent.KEYCODE_PASTE, 0))
+                main.postDelayed({ try {
+                    // 恢复前确认剪贴板仍是自己写的那份:期间用户复制了别的就不许覆盖
+                    val cur = cm.primaryClip
+                    val curText = if (cur != null && cur.itemCount > 0)
+                        cur.getItemAt(0).coerceToText(ctx)?.toString() else null
+                    if (curText == text) {
+                        if (old != null) cm.setPrimaryClip(old)
+                        else cm.setPrimaryClip(android.content.ClipData.newPlainText("", ""))
+                    } else RunLog.i("发送", "剪贴板已被新内容占用,不恢复旧剪贴板")
+                    } catch (ignored: Exception) {} }, 800)
+                out = "ok=1 native-paste"
+            } catch (e: Exception) { out = "ok=0 " + e.message }; latch.countDown() }
+            latch.await(2, java.util.concurrent.TimeUnit.SECONDS); return out
+        }
+        @android.webkit.JavascriptInterface
+        fun nativeEnter(): String {
+            val latch = java.util.concurrent.CountDownLatch(1); var out = "ok=0"
+            main.post { try { val wv = web; val now = android.os.SystemClock.uptimeMillis()
+                if (wv == null) { out = "ok=0 no-webview" } else {
+                wv.dispatchKeyEvent(android.view.KeyEvent(now, now, android.view.KeyEvent.ACTION_DOWN, android.view.KeyEvent.KEYCODE_ENTER, 0))
+                wv.dispatchKeyEvent(android.view.KeyEvent(now, now + 40, android.view.KeyEvent.ACTION_UP, android.view.KeyEvent.KEYCODE_ENTER, 0))
+                out = "ok=1 native-enter" } } catch (e: Exception) { out = "ok=0 " + e.message }
+                latch.countDown() }
+            latch.await(2, java.util.concurrent.TimeUnit.SECONDS); return out
+        }
 
         @android.webkit.JavascriptInterface
         fun sendAck(id: String, json: String) { SendQueue.bridgeAck(id, json) }
@@ -2448,7 +2693,9 @@ if(de){de.classList.add('dark');de.classList.remove('light');
             "return of.apply(this,arguments).then(function(r){" +
             "try{rec('fetch-resp '+r.status+' '+pat(r.url)+' '+(r.headers.get('content-type')||''));}catch(e){}return r;});};}" +
             "var oo=XMLHttpRequest.prototype.open;" +
-            "XMLHttpRequest.prototype.open=function(m,u){try{rec('xhr '+m+' '+pat(u));}catch(e){}" +
+            "XMLHttpRequest.prototype.open=function(m,u){try{rec('xhr '+m+' '+pat(u));" +
+            "this.__m=(m||'GET').toUpperCase();this.__u=String(u||'');" +
+            "this.addEventListener('load',function(){try{if(this.__m!=='GET'&&this.status>=200&&this.status<300&&!/heartbeat|ping|keepalive/i.test(this.__u))window.__miNetOkAt=Date.now();}catch(e){}});}catch(e){}" +
             "return oo.apply(this,arguments);};" +
             "var OW=window.WebSocket;if(OW){window.WebSocket=function(u,p){" +
             "try{rec('ws '+pat(u));}catch(e){}return p?new OW(u,p):new OW(u);};" +

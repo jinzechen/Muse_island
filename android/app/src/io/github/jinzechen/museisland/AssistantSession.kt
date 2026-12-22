@@ -13,6 +13,7 @@ import android.service.voice.VoiceInteractionSession
 import android.util.Log
 import android.view.Gravity
 import android.view.HapticFeedbackConstants
+import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.View
 import android.view.WindowManager
@@ -62,6 +63,7 @@ class AssistantSession(ctx: Context) : VoiceInteractionSession(ctx) {
     private var round = 0
     private var lastLoadingLog = ""
     private var prevInCall = false
+    private val avatarClipGate = StableGate<AvatarClip>(600) // s129长按页头像同源同去抖
     private var lastInteractAt = 0L
     private var collapseBlockAt = 0L
     private var analyzingSince = 0L
@@ -99,7 +101,12 @@ class AssistantSession(ctx: Context) : VoiceInteractionSession(ctx) {
     private var lastImeKey = ""
     private var keyboardUpNow = false
     private var lastAppliedIme = -1
+    private var kbCandidate: Boolean? = null; private var kbCandidateSince = 0L
+    private var kbSettle: Runnable? = null
     private var imeSettle: Runnable? = null
+    private var safeLeftPx = 0; private var safeRightPx = 0; private var safeTopPx = 0
+    private var navPx = 0
+    private var imeWatchListener: ((Int) -> Unit)? = null
 
     /**
      * 键盘避让一处算（上游 v39+v40）。ime=三路取大。
@@ -114,7 +121,24 @@ class AssistantSession(ctx: Context) : VoiceInteractionSession(ctx) {
         // v45:网页/窗口表两路只在网页态认,残留高度不许带回面板藏坞
         val web0 = Surface.current == SurfaceState.WEB
         val ime = if (web0) maxOf(imeSessionPx, imeWebPx, ImeWatch.heightPx) else imeSessionPx
-        val up0 = ime > dp(80)
+        val up0 = ime > dp(80) || (keyboardUpNow && ImeWatch.anyImeWindow) // s113语音面板不判落下
+        // s12租约露出期冻结布局,不抢焦点/重排
+        if (WebCapsule.get(context).sendLeaseActiveNow()) {
+            kbSettle?.let { h.removeCallbacks(it) }
+            val r = Runnable { applyImeLayout(why, force) }
+            kbSettle = r; h.postDelayed(r, 700); return
+        }
+        // s12键盘态迟滞500ms+坞最小驻留(s133同症)
+        if (up0 != keyboardUpNow) {
+            val nowKb = System.currentTimeMillis()
+            if (kbCandidate != up0) { kbCandidate = up0; kbCandidateSince = nowKb }
+            if (nowKb - kbCandidateSince < 500) {
+                kbSettle?.let { h.removeCallbacks(it) }
+                val r = Runnable { applyImeLayout(why, force) }
+                kbSettle = r; h.postDelayed(r, 520 - (nowKb - kbCandidateSince)); return
+            }
+            kbCandidate = null
+        } else kbCandidate = null
         // v50 键盘让位:面板/网页两态键盘起坞整排 GONE,落下恢复
         sessionKeyboardUp = up0
         if (Surface.current == SurfaceState.PANEL || web0)
@@ -127,20 +151,30 @@ class AssistantSession(ctx: Context) : VoiceInteractionSession(ctx) {
             val r = Runnable { applyImeLayout("去抖落几何", true) }
             imeSettle = r; h.postDelayed(r, 300); return
         }
+        val appliedKey = "$ime/$navPx/$web0/$safeLeftPx/$safeRightPx/$safeTopPx"
+        if (!force && appliedKey == lastImeKey) return // s12 insets同值不重排
+        lastImeKey = appliedKey
         lastAppliedIme = ime
-        val nav = 0
+        applyKeyboardLayout(KeyboardState(ime, up0, navPx, safeLeftPx, safeRightPx, safeTopPx), why)
+    }
+
+    /** s112唯一落点:坞/能量/webInset/边缘带/底带/panel/dock一处落,
+     *  键盘起零座位无压底;悬浮窗去抖冻结保留在判定层。 */
+    private fun applyKeyboardLayout(state: KeyboardState, why: String) {
+        val nav = state.navPx
         val p = panel; val d = dock
+        val ime = state.imePx
         val rootH = outer?.height ?: 0
         p?.applyInsets(rootH, ime, nav)
         d?.applyInsets(ime, nav)
-        val up = ime > dp(80)
+        val up = state.up
         val web = Surface.current == SurfaceState.WEB
         if (up != keyboardUpNow) {
             keyboardUpNow = up
             RunLog.i("键盘", "键盘" + (if (up) "起来" else "落下") + " ime=" + ime +
                 "px 三路(会话=" + imeSessionPx + " 网页=" + imeWebPx +
                 " 窗口表=" + ImeWatch.heightPx + ") " + why)
-            WebCapsule.get(ctx).micYieldForKeyboard(up)
+            WebCapsule.get(context).micYieldForKeyboard(up)
         }
         if (web && up) {
             dock?.visibility = View.GONE
@@ -149,8 +183,9 @@ class AssistantSession(ctx: Context) : VoiceInteractionSession(ctx) {
                 val lp = it.layoutParams as FrameLayout.LayoutParams
                 lp.bottomMargin = ime + dp(76); it.layoutParams = lp // s69 同上
             }
-            val ks = KeyboardState(ime, up); val webInset = ks.imePx // s107零座位
-            WebCapsule.get(ctx).setWebBottomInset(webInset)
+            val webInset = state.imePx // s112零座位
+            WebCapsule.get(context).setWebSafeInsets(state.safeLeftPx, state.safeRightPx)
+            WebCapsule.get(context).setWebBottomInset(webInset)
             // 底带只留上带：下沿收到键盘上沿上方，键盘区不画底
             updateBackdropBand(rootH, webInset)
         } else {
@@ -164,13 +199,14 @@ class AssistantSession(ctx: Context) : VoiceInteractionSession(ctx) {
                 FrameLayout.LayoutParams.MATCH_PARENT, dp(PanelMetrics.WEB_ENERGY_H_DP)).apply {
                 gravity = android.view.Gravity.BOTTOM
                 leftMargin = dp(20); rightMargin = dp(20)
-                bottomMargin = PanelMetrics.bottomBase(ctx, ime, nav) +
+                bottomMargin = PanelMetrics.bottomBase(context, ime, nav) +
                     dp(PanelMetrics.DOCK_BOTTOM_DP + PanelMetrics.DOCK_H_DP + 6)
             }
-            val webInset = PanelMetrics.bottomBase(ctx, ime, nav) +
+            val webInset = PanelMetrics.bottomBase(context, ime, nav) +
                 dp(PanelMetrics.DOCK_BOTTOM_DP + PanelMetrics.DOCK_H_DP + 6 +
                     PanelMetrics.WEB_ENERGY_H_DP + 6)
-            WebCapsule.get(ctx).setWebBottomInset(webInset)
+            WebCapsule.get(context).setWebSafeInsets(state.safeLeftPx, state.safeRightPx)
+            WebCapsule.get(context).setWebBottomInset(webInset)
             updateBackdropBand(rootH, webInset)
         }
         val key = "$ime/$rootH/$web/$up"
@@ -223,7 +259,7 @@ class AssistantSession(ctx: Context) : VoiceInteractionSession(ctx) {
     // ---------- 页面 ----------
     override fun onCreateContentView(): View {
         val ctx = context
-        WebCapsule.get(ctx).start()
+        WebCapsule.get(context).start()
         SendQueue.init(ctx)
         try {
             val w = window?.window
@@ -262,11 +298,11 @@ class AssistantSession(ctx: Context) : VoiceInteractionSession(ctx) {
         outer = root
         val p = IslandPanel(ctx, PanelActions(
             onCollapse = {
-                RunLog.i("按钮", "你点了收起 | 通话=" + WebCapsule.get(ctx).callStageName())
+                RunLog.i("按钮", "你点了收起 | 通话=" + WebCapsule.get(context).callStageName())
                 collapse("button")
             },
             onWeb = {
-                RunLog.i("按钮", "你点了网页 | 健康=" + WebCapsule.get(ctx).pageHealthReason())
+                RunLog.i("按钮", "你点了网页 | 健康=" + WebCapsule.get(context).pageHealthReason())
                 Surface.go(SurfaceState.WEB, "点了网页")
             },
             onCrop = {
@@ -280,7 +316,7 @@ class AssistantSession(ctx: Context) : VoiceInteractionSession(ctx) {
             onExtract = { extractText() },
             onToggleRecording = { toggleRecording() },
             onLog = {
-                RunLog.i("按钮", "你点了日志 | 通话=" + WebCapsule.get(ctx).callStageName())
+                RunLog.i("按钮", "你点了日志 | 通话=" + WebCapsule.get(context).callStageName())
                 // 单实例第一道闸就在状态机：已经在日志态，连点直接忽略
                 Surface.go(SurfaceState.LOG, "点了日志")
             },
@@ -294,9 +330,9 @@ class AssistantSession(ctx: Context) : VoiceInteractionSession(ctx) {
             },
             onSend = { text -> sendTyped(text) },
             onRetryBanner = {
-                RunLog.i("按钮", "你点了立刻再试一次 | 阶段=" + WebCapsule.get(ctx).callStageName())
+                RunLog.i("按钮", "你点了立刻再试一次 | 阶段=" + WebCapsule.get(context).callStageName())
                 shownAt = System.currentTimeMillis()
-                WebCapsule.get(ctx).retryNow()
+                WebCapsule.get(context).retryNow()
             },
             onInteract = { lastInteractAt = System.currentTimeMillis(); armAutoHide() }
         )); panel = p
@@ -307,7 +343,7 @@ class AssistantSession(ctx: Context) : VoiceInteractionSession(ctx) {
             onRedial = {
                 RunLog.i("按钮", "你点了重新通话（挂断留页文字态）")
                 panel?.setCallEnded(false); dock?.setTextMode(false)
-                WebCapsule.get(ctx).clickCall()
+                WebCapsule.get(context).clickCall()
             },
             onExpand = {
                 // 坞身点击或上滑回长按页（15:49 那个「只剩坞、没回路」的补法）
@@ -344,12 +380,12 @@ class AssistantSession(ctx: Context) : VoiceInteractionSession(ctx) {
                 Surface.go(SurfaceState.PANEL, "原生边缘带朝里滑")
         }
         val onEdgeTap: (Float, Float) -> Unit = { x, y ->
-            if (Surface.current == SurfaceState.WEB) WebCapsule.get(ctx).tapAt(x, y)
+            if (Surface.current == SurfaceState.WEB) WebCapsule.get(context).tapAt(x, y)
         }
         // 带里长按选字整串转发（上游 v39）：贴边文字也能长按复制
         val onEdgeStream: (Int, Float, Float) -> Unit = { action, x, y ->
             if (Surface.current == SurfaceState.WEB)
-                WebCapsule.get(ctx).tapStream(action, x, y)
+                WebCapsule.get(context).tapStream(action, x, y)
         }
         val el = WebEdgeStripView(ctx, EdgeGestures.Swipe.LEFT_IN, onEdgeClaim,
             onEdgeTap, onEdgeStream).apply { visibility = View.INVISIBLE }
@@ -403,7 +439,7 @@ class AssistantSession(ctx: Context) : VoiceInteractionSession(ctx) {
         Surface.logSink = { RunLog.i("唤醒", "界面状态 " + it) }
         Surface.host = surfaceHost
         // 网页态没有返回/收起文字了，边缘手势和返回键从 WebView 那边报到这里
-        WebCapsule.get(ctx).onWebGesture = { action ->
+        WebCapsule.get(context).onWebGesture = { action ->
             h.post {
                 if (Surface.current != SurfaceState.WEB) return@post
                 when (action) {
@@ -415,7 +451,7 @@ class AssistantSession(ctx: Context) : VoiceInteractionSession(ctx) {
         }
         // s68:预测返回时底下长按页同步露出（0.96→1 缩放+渐显），
         // 跟系统返回底页预览同理；progress=0 且在网页态收回隐身
-        WebCapsule.get(ctx).onPredictiveBack = { prog ->
+        WebCapsule.get(context).onPredictiveBack = { prog ->
             h.post {
                 if (Surface.current == SurfaceState.WEB) {
                     if (prog > 0f) {
@@ -438,16 +474,24 @@ class AssistantSession(ctx: Context) : VoiceInteractionSession(ctx) {
                 if (Build.VERSION.SDK_INT >= 30) {
                     imeSessionPx = insets.getInsets(
                         android.view.WindowInsets.Type.ime()).bottom
+                    navPx = insets.getInsets(
+                        android.view.WindowInsets.Type.navigationBars()).bottom
+                    val safe = insets.getInsets(
+                        android.view.WindowInsets.Type.systemBars() or
+                        android.view.WindowInsets.Type.displayCutout())
+                    safeLeftPx = safe.left; safeRightPx = safe.right; safeTopPx = safe.top
                 }
             } catch (ignored: Exception) {}
             applyImeLayout("会话insets")
             insets
         }
         // 网页窗 insets + 无障碍窗口表 IME 真高，两路都喂同一处汇总
-        WebCapsule.get(ctx).onWebImeInset = { px ->
+        WebCapsule.get(context).onWebImeInset = { px ->
             h.post { imeWebPx = px; applyImeLayout("网页insets") }
         }
-        ImeWatch.listeners.add { h.post { applyImeLayout("窗口表") } }
+        imeWatchListener?.let { ImeWatch.listeners.remove(it) }
+        val iw: (Int) -> Unit = { h.post { applyImeLayout("窗口表") } }
+        imeWatchListener = iw; ImeWatch.listeners.add(iw)
         SendQueue.listener = { bubbles -> renderQueue(bubbles) }
         renderQueue(SendQueue.bubbles())
         return root
@@ -1010,18 +1054,26 @@ class AssistantSession(ctx: Context) : VoiceInteractionSession(ctx) {
         panel?.update(snap)
         dock?.syncFromPhase()
         val capId = IslandState.lastCaptionId
-        if (capId.isNotEmpty() && capId != baselineCaptionId)
+        if (capId.isNotEmpty() && capId != baselineCaptionId) {
             panel?.chat?.upsertCaption(capId, IslandState.lastCaptionText)
+            if (IslandState.lastCaptionFilesId == capId)
+                panel?.chat?.setCaptionFiles(capId, IslandState.lastCaptionFilesJson) { f ->
+                    WebCapsule.get(context).downloadFile(f.name, f.url)
+                }
+        }
         // 状态过期了形象也回常态：页面冻住时头像 sha 跟状态词一起冻，
         // 只修文字不修形象，岛和面板还是会挂着一副旧活儿的样子
         val statusFresh = OfficialStatusPolicy.isFresh(IslandState.officialText,
             IslandState.officialAt, System.currentTimeMillis(), snap.inCall)
-        panel?.avatar?.setClip(
-            if (snap.inCall) AvatarClip.CALL
-            else if (!statusFresh) AvatarClip.IDLE
-            else AvatarAssets.clipBySha(context, IslandState.pageAvSha)
-                ?: AvatarAssets.clipOf(snap.statusText) ?: AvatarClip.IDLE,
-            if (snap.inCall) 0 else IslandState.pageAvPhaseMs)
+        val wantAvatarClip = when {
+            snap.inCall -> AvatarClip.CALL
+            !statusFresh -> AvatarClip.IDLE
+            else -> AvatarAssets.clipBySha(context, IslandState.pageAvSha)
+                ?: AvatarAssets.clipOf(snap.statusText) ?: AvatarClip.IDLE
+        }
+        val shownAvatarClip = avatarClipGate.offer(wantAvatarClip, System.currentTimeMillis())
+        panel?.avatar?.setClip(shownAvatarClip,
+            if (shownAvatarClip == wantAvatarClip && !snap.inCall) IslandState.pageAvPhaseMs else 0)
         if (analyzingSince > 0 && IslandState.captionAt > analyzingSince) {
             IslandPhase.analyzingUntil = 0; analyzingSince = 0
         }
@@ -1108,6 +1160,11 @@ class AssistantSession(ctx: Context) : VoiceInteractionSession(ctx) {
             state.index, state.count, state.isFocused)
     }
 
+    override fun onKeyDown(keyCode: Int, event: KeyEvent): Boolean =
+        VolumeKeys.handle(context, event, "长按页") || super.onKeyDown(keyCode, event)
+    override fun onKeyUp(keyCode: Int, event: KeyEvent): Boolean =
+        VolumeKeys.handle(context, event, "长按页") || super.onKeyUp(keyCode, event)
+
     override fun onShow(args: Bundle?, showFlags: Int) {
         super.onShow(args, showFlags)
         // v50 锁屏闸：系统/跳板/恢复标志都绕不过这一道。锁着不进会话、
@@ -1173,8 +1230,14 @@ class AssistantSession(ctx: Context) : VoiceInteractionSession(ctx) {
         if (IslandState.inCallNow) {
             IslandPhase.callIntent = true
             RunLog.i("唤醒", "回页面，通话还活着，不重拨")
-        } else {
+        } else if (AppPrefs.autoCall(context)) {
+            RunLog.i("唤醒", "激活自动通话开着,长按自动拨号")
             wc.clickCall()
+        } else {
+            IslandPhase.callIntent = false
+            panel?.setCallEnded(true); dock?.setTextMode(true)
+            RunLog.i("唤醒", "激活自动通话关着,进文字态手动点通话")
+            SendQueue.kick("text-mode-wake")
         }
         IslandState.callPriority = true
         IslandState.callPriorityAt = System.currentTimeMillis()

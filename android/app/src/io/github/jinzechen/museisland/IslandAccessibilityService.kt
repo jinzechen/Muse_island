@@ -48,6 +48,7 @@ class IslandAccessibilityService : AccessibilityService() {
         officialSync = OfficialSync(this).also { it.start() }
         // 只显示一个岛：下面圆形自绘岛（放大）。上面系统超级岛已停发，
         // 不重复显示（用户定）。
+        if (LockGate.isKeyguardShowing(this)) IslandGate.setLockHidden(true, "无障碍连接时已锁屏")
         overlay = IslandOverlay(this)
         IslandState.officialListener = Runnable { overlay?.show(); overlay?.update() }
         overlay?.show()

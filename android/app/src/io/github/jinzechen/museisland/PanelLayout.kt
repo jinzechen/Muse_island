@@ -100,6 +100,7 @@ class IslandPanel(ctx: Context, private val actions: PanelActions) : FrameLayout
     private val header = LinearLayout(ctx)
     private val statusDot = View(ctx)
     private val statusText = TextView(ctx)
+    private val statusTextGate = StableGate<String>(800) // s130状态文字最小驻留800ms
     private val subText = TextView(ctx)
     private val banner = LinearLayout(ctx)
     private val bannerText = TextView(ctx)
@@ -153,7 +154,7 @@ class IslandPanel(ctx: Context, private val actions: PanelActions) : FrameLayout
         })
         statusText.apply {
             text = "Muse"          // 第一帧还没真状态时就只说名字，不预支「正在接通」
-            textSize = 18f; setTextColor(IslandColors.TEXT); isSingleLine = true
+            textSize = AppleTokens.HEADLINE; // s119 Headline17 setTextColor(IslandColors.TEXT); isSingleLine = true
             ellipsize = TextUtils.TruncateAt.END
             typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
         }
@@ -190,7 +191,7 @@ class IslandPanel(ctx: Context, private val actions: PanelActions) : FrameLayout
         banner.setPadding(dp(16), dp(12), dp(16), dp(12))
         banner.visibility = GONE
         bannerText.apply {
-            textSize = 14.5f; setTextColor(IslandColors.TEXT); setLineSpacing(0f, 1.3f)
+            textSize = AppleTokens.SUBHEAD; // s119 Subhead15 setTextColor(IslandColors.TEXT); setLineSpacing(0f, 1.3f)
         }
         banner.addView(bannerText)
         bannerRetry = iconOnlyButton(ctx, "retry", "立刻再试一次", IslandColors.YELLOW, Color.BLACK, stroke = 0)
@@ -259,7 +260,7 @@ class IslandPanel(ctx: Context, private val actions: PanelActions) : FrameLayout
         input = EditText(ctx).apply {
             hint = "打字和助手说话"
             setHintTextColor(IslandColors.TEXT_TER)
-            setTextColor(IslandColors.TEXT); textSize = 16.5f
+            setTextColor(IslandColors.TEXT); textSize = AppleTokens.BODY // s119 Body17
             // s70:单行横滚截字（帧证：长句左半截没了）。多行最多3行，
             // 输入胶囊向上长高，字全露；发送仍走发送钮/IME send
             isSingleLine = false; maxLines = 3; minLines = 1
@@ -421,7 +422,8 @@ class IslandPanel(ctx: Context, private val actions: PanelActions) : FrameLayout
             else -> label.removeSuffix("…")
         }
         if (callEndedNotice && !snap.inCall) label = "通话已结束"
-        if (statusText.text.toString() != label) statusText.text = label
+        val shownLabel = statusTextGate.offer(label, now)
+        if (statusText.text.toString() != shownLabel) statusText.text = shownLabel // 同文不重绘
         val dotColor = if (snap.inCall || snap.phase == Phase.CONNECTING) IslandColors.YELLOW
             else IslandColors.BASELINE_GRAY
         if (statusDot.tag != dotColor) {

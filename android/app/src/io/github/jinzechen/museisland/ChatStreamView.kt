@@ -39,7 +39,7 @@ class ChatStreamView(ctx: Context) : FrameLayout(ctx) {
         val key: String, val who: Who, val root: LinearLayout,
         val text: TextView, val meta: TextView, val actions: LinearLayout,
         val imgWrap: FrameLayout, val img: android.widget.ImageView,
-        val imgStatus: TextView
+        val imgStatus: TextView, val files: LinearLayout
     ) { var body: String = "" }
 
     private val scroll = FadingScrollView(ctx)
@@ -88,12 +88,80 @@ class ChatStreamView(ctx: Context) : FrameLayout(ctx) {
         if (existing != null) {
             if (existing.body == body) return
             existing.body = body; existing.text.text = body
+            existing.text.visibility = VISIBLE
             afterChange(existing)
             return
         }
         // 同一句话换了 id 又来一遍（官网重挂消息时见过）：不重复上屏
         if (entries.lastOrNull { it.who == Who.MUSEISLAND }?.body == body) return
         val e = newEntry(key, Who.MUSEISLAND, body)
+        afterChange(e)
+    }
+
+    /** s144 网页端文件条目：名字/地址/大小，点按下载到 Download。 */
+    class WebFile(val name: String, val url: String, val size: String)
+
+    /**
+     * s144 文件卡：网页消息里的文件在对话框里显示，整卡可点下载。
+     * 清单签名没变不重渲染（去抖，不闪）；纯文件消息建条目藏空文本。
+     * HIG：文件名中间省略保扩展名、副行带大小、命中区≥48dp、成败就近明说。
+     */
+    fun setCaptionFiles(id: String, json: String, onDownload: (WebFile) -> Unit) {
+        val files = ArrayList<WebFile>()
+        try {
+            val arr = org.json.JSONArray(json)
+            for (i in 0 until arr.length()) {
+                val o = arr.optJSONObject(i) ?: continue
+                val url = o.optString("url"); if (url.isEmpty()) continue
+                files.add(WebFile(o.optString("name").ifEmpty { "download" },
+                    url, o.optString("size")))
+            }
+        } catch (ignored: Exception) {}
+        if (files.isEmpty()) return
+        val key = "cap:" + id
+        var e = entries.lastOrNull { it.key == key }
+        if (e == null) {
+            e = newEntry(key, Who.MUSEISLAND, "")
+            e.text.visibility = GONE
+        }
+        if (e.files.tag == json) return
+        e.files.tag = json
+        e.files.removeAllViews()
+        e.files.visibility = VISIBLE
+        for (f in files) {
+            val ext = f.name.substringAfterLast('.', "").uppercase()
+            val card = LinearLayout(context).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                background = roundedBg(IslandColors.GLASS_FILL, dp(16).toFloat(),
+                    IslandColors.BORDER_SOFT, dp(1))
+                setPadding(dp(8), dp(6), dp(14), dp(6))
+                minimumHeight = dp(56)
+                isClickable = true
+                contentDescription = "文件 " + f.name + "，点按下载到 Download 文件夹"
+                setOnClickListener { onDownload(f) }
+            }
+            val btn = iconOnlyButton(context, "download",
+                "下载 " + f.name + " 到 Download 文件夹",
+                IslandColors.GRAY_BTN_DIM, IslandColors.TEXT, iconDp = 22)
+            btn.setOnClickListener { onDownload(f) }
+            card.addView(btn, LinearLayout.LayoutParams(dp(48), dp(48)))
+            val col = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
+            col.addView(TextView(context).apply {
+                text = f.name; textSize = 16f; setTextColor(IslandColors.TEXT)
+                maxLines = 1; ellipsize = android.text.TextUtils.TruncateAt.MIDDLE
+            })
+            col.addView(TextView(context).apply {
+                text = listOf(ext, f.size, "点按下载到 Download")
+                    .filter { it.isNotEmpty() }.joinToString(" · ")
+                textSize = 13f; setTextColor(IslandColors.TEXT_SEC); maxLines = 1
+            })
+            card.addView(col, LinearLayout.LayoutParams(0,
+                LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { leftMargin = dp(10) })
+            e.files.addView(card, LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(8) })
+        }
         afterChange(e)
     }
 
@@ -242,7 +310,7 @@ class ChatStreamView(ctx: Context) : FrameLayout(ctx) {
     fun addScreenText(header: String, body: String, onSend: (() -> Unit)?) {
         val key = "notice:" + (++seq)
         val e = newEntry(key, Who.NOTICE, header + "\n" + body)
-        e.text.textSize = 15f
+        e.text.textSize = AppleTokens.BODY // s119气泡Body17
         e.text.setTextColor(IslandColors.TEXT)
         e.text.background = roundedBg(IslandColors.GLASS_FILL, dp(18).toFloat(),
             IslandColors.BORDER_SOFT, dp(1))
@@ -303,7 +371,7 @@ class ChatStreamView(ctx: Context) : FrameLayout(ctx) {
         val root = LinearLayout(ctx).apply { orientation = LinearLayout.VERTICAL }
         val tv = TextView(ctx)
         val meta = TextView(ctx).apply {
-            textSize = 12.5f; setTextColor(IslandColors.TEXT_SEC); visibility = GONE
+            textSize = AppleTokens.FOOTNOTE; // s119 Footnote13 setTextColor(IslandColors.TEXT_SEC); visibility = GONE
             setPadding(dp(4), dp(3), dp(4), 0); minHeight = dp(28)
         }
         when (who) {
@@ -356,6 +424,11 @@ class ChatStreamView(ctx: Context) : FrameLayout(ctx) {
             })
         }
         root.addView(imgWrap)
+        val filesBox = LinearLayout(ctx).apply {
+            orientation = LinearLayout.VERTICAL; visibility = GONE
+        }
+        root.addView(filesBox, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
         root.addView(meta)
         val actRow = LinearLayout(ctx).apply {
             orientation = LinearLayout.HORIZONTAL; visibility = GONE
@@ -366,7 +439,7 @@ class ChatStreamView(ctx: Context) : FrameLayout(ctx) {
             LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT)
         lp.topMargin = if (entries.isEmpty()) 0 else dp(if (who == Who.NOTICE) 8 else 14)
         list.addView(root, lp)
-        val e = Entry(key, who, root, tv, meta, actRow, imgWrap, img, imgStatus).apply { this.body = body }
+        val e = Entry(key, who, root, tv, meta, actRow, imgWrap, img, imgStatus, filesBox).apply { this.body = body }
         entries.add(e)
         while (entries.size > 60) { list.removeView(entries[0].root); entries.removeAt(0) }
         return e

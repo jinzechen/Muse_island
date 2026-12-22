@@ -64,7 +64,7 @@ object AvatarSourcePicker {
                 setTextColor(0xFFFFFFFF.toInt()); typeface = Typeface.DEFAULT_BOLD
             })
             col.addView(TextView(a).apply {
-                text = desc; textSize = 12.5f; setTextColor(0xFF98989F.toInt())
+                text = desc; textSize = 13f; setTextColor(0xFF98989F.toInt())
                 setPadding(0, dp(a, 3), 0, 0); setLineSpacing(0f, 1.25f)
             })
             row.addView(col, LinearLayout.LayoutParams(0, -2, 1f))

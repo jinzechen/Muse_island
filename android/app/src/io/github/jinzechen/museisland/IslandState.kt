@@ -29,6 +29,7 @@ class IslandState private constructor() {
                     .setContentTitle("Muse Island")
                     .setContentText("守护中")
                     .setOngoing(true).setOnlyAlertOnce(true)
+                    .setVisibility(Notification.VISIBILITY_SECRET) // s115锁屏不露守护通知
                     .setShowWhen(false).build()
         }
 
@@ -137,6 +138,8 @@ class IslandState private constructor() {
         @JvmField @Volatile var captionSpeakingAt: Long = 0
         @JvmField @Volatile var lastCaptionText: String = "" // 长按页卡片读同一份真文字
         @JvmField @Volatile var lastCaptionId: String = ""
+        @JvmField @Volatile var lastCaptionFilesId: String = "" // s144 网页文件清单
+        @JvmField @Volatile var lastCaptionFilesJson: String = "[]"
 
         @JvmStatic
         fun postCaption(id: String, text: String, speaking: Boolean) {
@@ -145,6 +148,11 @@ class IslandState private constructor() {
             val changed = synchronized(captionPager) { captionPager.submit(id, text, now) }
             lastCaptionText = text; lastCaptionId = id
             if (changed) { captionAt = now; officialListener?.run() }
+        }
+
+        @JvmStatic
+        fun postCaptionFiles(id: String, json: String) {
+            lastCaptionFilesId = id; lastCaptionFilesJson = json
         }
 
         /** 通话结束恢复官网真实状态+帧。 */

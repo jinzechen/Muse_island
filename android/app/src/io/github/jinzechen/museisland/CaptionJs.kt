@@ -88,6 +88,19 @@ function __capClassify(el){
   if(a+u>=8&&a/(a+u)>0.92)return {role:'assistant',why:'group-unanimous'};
   if(a+u>=8&&u/(a+u)>0.92)return {role:'user',why:'group-unanimous'};}
  return {role:'',why:'unknown'};}
+function __capFiles(el){var out=[],seen={};try{var as=el.querySelectorAll('a[href],[download]');
+ for(var i=0;i<as.length;i++){var a=as[i],href=a.href||'';if(!href||seen[href])continue;
+  var dl=a.getAttribute?a.getAttribute('download'):null,path='';
+  try{path=new URL(href,location.href).pathname;}catch(e){path=href;}
+  var ext=(path.match(/\.([a-z0-9]{1,8})$/i)||[])[1]||'';
+  var known=/^(pdf|doc|docx|xls|xlsx|ppt|pptx|txt|md|csv|json|zip|apk|mp3|mp4|mov|wav|png|jpg|jpeg|gif|webp|html|xml|log|epub)$/i.test(ext);
+  if(!(dl!==null||known||/\/(download|downloads|attachment|attachments|files?)\//i.test(path)||href.indexOf('blob:')===0||href.indexOf('data:')===0))continue;
+  seen[href]=1;var name=(dl||'').trim();
+  if(!name){var t=(a.textContent||'').trim().replace(/\s+/g,' ');if(/\.[a-z0-9]{1,8}$/i.test(t)&&t.length<120)name=t;}
+  if(!name){try{name=decodeURIComponent(path.split('/').pop()||'');}catch(e){name=path.split('/').pop()||'';}}
+  if(!name)name='download';var size='',p=a.parentElement;
+  for(var d=0;d<3&&p;d++,p=p.parentElement){var m=(p.textContent||'').match(/(\d+(?:\.\d+)?\s*(?:B|KB|MB|GB))/i);if(m){size=m[1].replace(/\s+/g,'');break;}}
+  out.push({name:name.slice(0,120),url:href,size:size});if(out.length>=8)break;}}catch(e){}return out;}
 window.__miCapScan=function(){try{
  if(!window.IslandBridge||!document.body)return;
  var now=Date.now();if(now-__capLastScan<350)return;__capLastScan=now;
@@ -116,13 +129,15 @@ window.__miCapScan=function(){try{
  if(keys.length>10)keys.slice(0,keys.length-10).forEach(function(k){delete __capTrack[k];});
  for(var i=Math.max(0,els.length-8);i<els.length;i++){var el=els[i],id=el.getAttribute('data-message-id');
   var tr=__capTrack[id];if(!tr)continue;
-  var text=__capText(el);if(!text)continue;
+  var text=__capText(el),files=__capFiles(el);if(!text&&!files.length)continue;
   if(!tr.role){var c=__capClassify(el);tr.role=c.role;tr.why=c.why;
    if(!tr.role&&tr.lastLen>0&&text.length>tr.lastLen+8&&speaking){tr.role='assistant';tr.why='grew-while-speaking';
     __capDiag('classify-late id='+__capHash(id)+' assistant grew-while-speaking');}}
   tr.lastLen=text.length;
   if(tr.role!=='assistant')continue;
-  if(text===tr.sent)continue;tr.sent=text;
+  var fj=JSON.stringify(files);
+  if(fj!==tr.sentFiles){tr.sentFiles=fj;try{window.IslandBridge.captionFiles('m:'+id,fj);}catch(e){}}
+  if(!text||text===tr.sent)continue;tr.sent=text;
   try{window.IslandBridge.caption('m:'+id,text.slice(0,4000),'message-'+tr.why,!!speaking);}catch(e){}}
 }catch(e){}};
 }}catch(e){}

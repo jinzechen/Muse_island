@@ -320,7 +320,7 @@ class VoiceSession(context: Context) {
                 val lang = tts!!.setLanguage(Locale.CHINA)
                 Log.i(TAG, "tts setLanguage zh result=" + lang)
                 tts!!.setAudioAttributes(AudioAttributes.Builder()
-                        .setUsage(AudioAttributes.USAGE_ASSISTANT)
+                        .setUsage(AudioAttributes.USAGE_MEDIA) // s113与STREAM_MUSIC对齐
                         .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build())
                 tts!!.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
                     override fun onStart(id: String?) { Log.i(TAG, "tts onStart " + id) }
@@ -361,8 +361,9 @@ class VoiceSession(context: Context) {
             // 音量值和音频模式都归系统（上游 v38 定：别改系统音量设置），
             // 这里只申请音频焦点，不 setStreamVolume、不切 mode
             val attrs = AudioAttributes.Builder()
-                    .setUsage(AudioAttributes.USAGE_ASSISTANT)
+                    .setUsage(AudioAttributes.USAGE_MEDIA) // s113与STREAM_MUSIC对齐
                     .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build()
+            focusReq?.let { try { am.abandonAudioFocusRequest(it) } catch (ignored: Exception) {} }
             focusReq = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT)
                     .setAudioAttributes(attrs).setWillPauseWhenDucked(false).build()
             val fr = am.requestAudioFocus(focusReq!!)

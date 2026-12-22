@@ -130,7 +130,7 @@ class LogViewerActivity : Activity() {
         val search = EditText(this)
         search.hint = "搜关键词，比如 接通 / 排队 / 探针"
         search.textSize = 15f
-        search.setTextColor(0xFFEBEBF5.toInt()); search.setHintTextColor(0xFF636366.toInt())
+        search.setTextColor(0xFFEBEBF5.toInt()); search.setHintTextColor(0xFF98989F.toInt())
         search.background = bg(0xFF1C1C1E.toInt(), 12)
         search.setPadding(dp(14), dp(10), dp(14), dp(10))
         search.isSingleLine = true
@@ -185,7 +185,7 @@ class LogViewerActivity : Activity() {
         paintChips()
 
         countLine = TextView(this)
-        countLine.textSize = 12f; countLine.setTextColor(0xFF636366.toInt())
+        countLine.textSize = 12f; countLine.setTextColor(0xFF98989F.toInt())
         countLine.setPadding(0, dp(4), 0, dp(6))
         root.addView(countLine)
 
@@ -333,7 +333,7 @@ class LogViewerActivity : Activity() {
                 top.orientation = LinearLayout.HORIZONTAL
                 top.tag = "top"
                 val time = TextView(this@LogViewerActivity); time.tag = "time"
-                time.textSize = 13f; time.setTextColor(0xFF636366.toInt())
+                time.textSize = 13f; time.setTextColor(0xFF98989F.toInt())
                 time.typeface = Typeface.MONOSPACE
                 top.addView(time, LinearLayout.LayoutParams(dp(72), -2))
                 val body = TextView(this@LogViewerActivity); body.tag = "body"

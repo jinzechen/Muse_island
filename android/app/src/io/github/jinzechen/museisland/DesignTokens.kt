@@ -38,7 +38,7 @@ object IslandColors {
     val BORDER_SOFT = 0x26FFFFFF
     val TEXT = 0xFFFFFFFF.toInt()
     val TEXT_SEC = 0xB3EBEBF5.toInt()         // secondaryLabel 一档，不再往淡了用
-    val TEXT_TER = 0x73EBEBF5
+    val TEXT_TER = 0x99EBEBF5.toInt() // s119 hint对比:45%→60% alpha,小字过4.5:1
     val YELLOW = 0xFFFFD60A.toInt()           // 强调黄
     val WARM_WHITE = 0xFFFFF8E0.toInt()
     val RED = 0xFFFF453A.toInt()              // 只挂断，别处不许出现
@@ -53,6 +53,19 @@ object IslandColors {
         fun ch(a: Int, b: Int) = (a + (b - a) * k).toInt()
         return (0xFF shl 24) or (ch(255, 255) shl 16) or (ch(214, 248) shl 8) or ch(10, 224)
     }
+}
+
+/** s119苹果设计令牌(逆向references/hig原文):字阶typography Large默认,
+ *  间距4pt网格layout,触控44 buttons/accessibility,圆角同心,动效220ms克制motion。
+ *  新UI只准从这里取数,不再散写魔法字号。岛几何冻结不在此列。 */
+object AppleTokens {
+    const val TITLE3 = 20f; const val HEADLINE = 17f; const val BODY = 17f
+    const val CALLOUT = 16f; const val SUBHEAD = 15f; const val FOOTNOTE = 13f
+    const val CAPTION1 = 12f; const val CAPTION2 = 11f
+    const val SPACE4 = 4; const val SPACE8 = 8; const val SPACE12 = 12
+    const val SPACE16 = 16; const val SPACE20 = 20; const val SPACE24 = 24
+    const val RADIUS_S = 10; const val RADIUS_M = 14; const val RADIUS_L = 18
+    const val HIT = 44; const val MOTION_MS = 220L
 }
 
 fun Context.dp(v: Float): Int = (v * resources.displayMetrics.density + 0.5f).toInt()
@@ -456,6 +469,8 @@ class LineIcon(
             "check" -> { val w = Paint(p).apply { strokeWidth = strokePx * 1.5f }
                 line(-7f, 0.5f, -2f, 5.5f, w); line(-2f, 5.5f, 7.5f, -5.5f, w) }
             "new-talk" -> { line(-6f, -3f, 0f, 3f); line(6f, -3f, 0f, 3f); dot(0f, -7.5f, 1.8f, accent) }
+            "download" -> { line(0f, -8f, 0f, 3f); line(-5f, -2f, 0f, 3f); line(5f, -2f, 0f, 3f)
+                line(-8f, 5f, -8f, 9f); line(-8f, 9f, 8f, 9f); line(8f, 9f, 8f, 5f) }
             // 拼错名字不许安静空钮:画个问号形并记一次日志,真机一眼看得出
             else -> {
                 if (unknownIcons.add(kind)) RunLog.w("图标", "未知图标名 " + kind + ",画了警示形,不是空钮")

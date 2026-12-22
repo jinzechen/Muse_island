@@ -45,6 +45,7 @@ class BackgroundGlow(private val svc: AccessibilityService) {
     }
 
     private fun want(): Boolean {
+        if (IslandGate.lockHidden || LockGate.isKeyguardShowing(svc)) return false // s115锁屏光圈同撤,通话不断
         if (AssistantSession.showing) return false
         if (svc.resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE) return false
         // 叫了才响应：对话中/拨号意图/助手说话；平时不响应

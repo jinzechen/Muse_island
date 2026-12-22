@@ -50,6 +50,10 @@ object GuardState {
 }
 
 /** 无界面守护前台服务：灵动岛状态 + 网页壳 + 语音通话入口，持续录音是默认关的可选项。保活见 KeepAlive。 */
+private fun recUid(c: android.media.AudioRecordingConfiguration): Int = try {
+    c.javaClass.getMethod("getClientUid").invoke(c) as Int
+} catch (e: Exception) { -1 }
+
 class ShellService : Service() {
     private var recorder: Recorder? = null
     private var voice: VoiceSession? = null
@@ -57,6 +61,9 @@ class ShellService : Service() {
     @Volatile private var paused = false
     @Volatile var heardVoiceAt = 0L
     private var unlockReceiver: BroadcastReceiver? = null
+    private var micRestore: Runnable? = null // s113键盘落下恢复防抖
+    private var recCallback: android.media.AudioManager.AudioRecordingCallback? = null
+    private var imeListener: ((Int) -> Unit)? = null
 
     private val animTick = object : Runnable {
         override fun run() {
@@ -70,6 +77,7 @@ class ShellService : Service() {
     private val statusTick = object : Runnable {
         override fun run() {
             writeStatus()
+            SelfHeal.ensureAll(this@ShellService, "状态tick") // s136岛自愈对账
             Uploader.purgeOld(this@ShellService, 55_000, recorder?.currentSegment ?: "")
             handler.postDelayed(this, 10_000)
         }
@@ -82,6 +90,7 @@ class ShellService : Service() {
         IslandState.callPriority = false
         voice = VoiceSession(this)
         WebCapsule.get(this).start() // 内置网页壳：官网胶囊实时同步主线
+        SelfHeal.ensureAll(this, "守护起来") // s136被拉回来先补岛
         recorder = Recorder(this, object : Recorder.WakeListener {
             override fun onWakeCandidate() { Log.i(TAG, "wake candidate (energy)") }
             override fun onVoice() {
@@ -93,28 +102,83 @@ class ShellService : Service() {
         // 支麦，键盘里语音输入不了。键盘落下再恢复——但持续录音默认
         // 关，只有使用者亲手开过（recordingEnabled）才续上，暂停/通话
         // 的闸同样不破，绝不借键盘落下偷偷开录音。
-        ImeWatch.listeners.add { h ->
-            val up = h > 80 * resources.displayMetrics.density
-            // s78:通话麦让行全局判定，不只挂会话 insets——通话中切到
-            // 别的 App 弹键盘时会话不在场，让麦永不触发。
-            WebCapsule.get(this).micYieldForKeyboard(up)
-            if (up) { recorder?.stop(); RunLog.i("键盘", "键盘起来，持续录音+通话麦让给输入法") }
-            else if (!userPaused && AppConfig.recordingEnabled(this) &&
-                hasRecordPermission() && !IslandState.inCallNow) {
-                recorder?.start(); RunLog.i("键盘", "键盘落下，持续录音恢复")
+        // s113键盘让麦:任一输入法窗在场(含语音面板/悬浮键盘)就让,
+        // 不再只认贴底>80dp;落下等3.5秒防抖+复查无IME/无他人录音才恢复,
+        // 收键盘立刻用语音消息不被抢麦。监听配对移除防重建重复触发。
+        imeListener?.let { ImeWatch.listeners.remove(it) }
+        val listener: (Int) -> Unit = { h ->
+            val up = ImeWatch.anyImeWindow || h > 80 * resources.displayMetrics.density
+            if (up) {
+                micRestore?.let { handler.removeCallbacks(it) }; micRestore = null
+                WebCapsule.get(this).micYieldForKeyboard(true)
+                recorder?.stop(); RunLog.i("键盘", "输入法在场,守护录音+通话麦让给输入法")
+            } else {
+                micRestore?.let { handler.removeCallbacks(it) }
+                val r = Runnable {
+                    micRestore = null
+                    val otherRec = try {
+                        (getSystemService(Context.AUDIO_SERVICE) as android.media.AudioManager)
+                            .activeRecordingConfigurations.any {
+                                recUid(it) != android.os.Process.myUid() }
+                    } catch (e: Exception) { false }
+                    if (ImeWatch.anyImeWindow || otherRec) {
+                        RunLog.i("键盘", "恢复防抖复查:输入法/他人录音还在,不抢麦")
+                    } else {
+                        WebCapsule.get(this).micYieldForKeyboard(false)
+                        if (!userPaused && AppConfig.recordingEnabled(this) && hasRecordPermission() && !IslandState.inCallNow) {
+                            recorder?.start(); RunLog.i("键盘", "键盘落下防抖过,守护录音恢复,通话麦接回")
+                        }
+                    }
+                }
+                micRestore = r; handler.postDelayed(r, 3500)
             }
         }
-        // v50 锁屏闸：解锁事件只恢复可唤醒/踢队列，绝不自动拉起会话
+        imeListener = listener; ImeWatch.listeners.add(listener)
+        // s113所有权让麦:别的uid一开始录音立刻停守护+让通话麦,
+        // 不等键盘信号(输入法语音常以变矮面板出现,高度信号会误判落下)
+        try {
+            val am = getSystemService(Context.AUDIO_SERVICE) as android.media.AudioManager
+            val cb = object : android.media.AudioManager.AudioRecordingCallback() {
+                override fun onRecordingConfigChanged(
+                    configs: MutableList<android.media.AudioRecordingConfiguration>) {
+                    val other = configs.any { recUid(it) != android.os.Process.myUid() }
+                    if (other) handler.post {
+                        recorder?.stop()
+                        WebCapsule.get(this@ShellService).micYieldForKeyboard(true)
+                        RunLog.i("键盘", "别的App/输入法开始录音,守护+通话麦立刻让行")
+                    }
+                }
+            }
+            recCallback = cb; am.registerAudioRecordingCallback(cb, handler)
+        } catch (e: Exception) { Log.w(TAG, "rec callback", e) }
+        // s115锁屏撤岛:SCREEN_OFF无条件藏(覆盖锁屏延迟),SCREEN_ON按
+        // isKeyguardLocked判,USER_PRESENT恢复+踢队列。通话锁屏不断话。
         try {
             val recv = object : BroadcastReceiver() {
                 override fun onReceive(c: Context?, i: Intent?) {
-                    RunLog.i("锁屏", "解锁了，锁屏闸恢复可唤醒，队列接着发")
-                    SendQueue.kick("user-present")
+                    when (i?.action) {
+                        Intent.ACTION_SCREEN_OFF -> {
+                            IslandGate.setLockHidden(true, "SCREEN_OFF")
+                            try { getSystemService(android.app.NotificationManager::class.java)
+                                .cancel(IslandState.NOTIF_ID) } catch (ignored: Exception) {}
+                        }
+                        Intent.ACTION_SCREEN_ON ->
+                            IslandGate.setLockHidden(LockGate.isKeyguardShowing(this@ShellService), "SCREEN_ON")
+                        Intent.ACTION_USER_PRESENT -> {
+                            IslandGate.setLockHidden(false, "USER_PRESENT")
+                            RunLog.i("锁屏", "解锁了,岛恢复,队列接着发")
+                            SendQueue.kick("user-present")
+                        }
+                    }
                 }
             }
-            registerReceiver(recv, IntentFilter(Intent.ACTION_USER_PRESENT))
+            registerReceiver(recv, IntentFilter().apply {
+                addAction(Intent.ACTION_SCREEN_OFF); addAction(Intent.ACTION_SCREEN_ON)
+                addAction(Intent.ACTION_USER_PRESENT)
+            })
             unlockReceiver = recv
-        } catch (e: Exception) { Log.w(TAG, "unlock receiver", e) }
+            if (LockGate.isKeyguardShowing(this)) IslandGate.setLockHidden(true, "守护起来时已锁屏")
+        } catch (e: Exception) { Log.w(TAG, "lock receiver", e) }
         publish()
     }
 
@@ -241,6 +305,9 @@ class ShellService : Service() {
 
     override fun onDestroy() {
         try { unlockReceiver?.let { unregisterReceiver(it) } } catch (ignored: Exception) {}
+        try { recCallback?.let { (getSystemService(Context.AUDIO_SERVICE)
+            as android.media.AudioManager).unregisterAudioRecordingCallback(it) } } catch (ignored: Exception) {}
+        imeListener?.let { ImeWatch.listeners.remove(it) }
         unlockReceiver = null
         RunLog.w("系统", "守护服务被销毁了，看门狗到点会把我拉回来")
         RunLog.flushSync()

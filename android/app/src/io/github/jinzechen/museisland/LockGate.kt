@@ -23,9 +23,18 @@ object LockGate {
             as? KeyguardManager)?.isDeviceLocked == true
     } catch (e: Exception) { false }
 
+    /** s115可见性谓词:含滑动锁的锁屏界面也算锁屏(岛/光圈不露)。
+     *  入口闸isLocked只认真锁不变,两者不混。 */
+    fun isKeyguardShowing(ctx: Context): Boolean = try {
+        val km = ctx.applicationContext.getSystemService(Context.KEYGUARD_SERVICE)
+            as? KeyguardManager
+        km?.isKeyguardLocked == true || km?.isDeviceLocked == true
+    } catch (e: Exception) { false }
+
     /** 锁着返回 true 并明说。toast 节流，连点不刷屏。 */
     fun blocked(ctx: Context, where: String): Boolean {
         if (!isLocked(ctx)) return false
+        IslandGate.setLockHidden(true, "锁屏闸:" + where) // s137提示与岛不许同屏,先撤岛
         RunLog.i("锁屏", "锁屏闸拦下 | 入口=" + where + "，先解锁再叫助手")
         val now = System.currentTimeMillis()
         if (now - lastToastAt > 2500) {
