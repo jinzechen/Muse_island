@@ -1174,7 +1174,7 @@ class AssistantSession(ctx: Context) : VoiceInteractionSession(ctx) {
             try { hide() } catch (ignored: Exception) {}
             return
         }
-        showing = true; selfShowing = true
+        showing = true; selfShowing = true; lastShownAt = System.currentTimeMillis()
         // 选文件回来的恢复放最前面：跳过截图、跳过拨号、不重置现场、不重抽光
         if (args?.getString(FilePickerActivity.KEY_RESTORE) ==
                 FilePickerActivity.RESTORE_FILE_PICKER) {
@@ -1326,5 +1326,6 @@ class AssistantSession(ctx: Context) : VoiceInteractionSession(ctx) {
     companion object {
         private const val TAG = "AssistantSession"
         @Volatile var showing = false
+        @Volatile var lastShownAt = 0L // s148 WakeRouter onShow 回执
     }
 }

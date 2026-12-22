@@ -219,7 +219,7 @@ class ShellService : Service() {
                 IslandState.callPriority = true
                 IslandState.callPriorityAt = System.currentTimeMillis()
                 IslandState.postStatus(this, "听你说话", "助手在，听你说。", true)
-                if (!IslandVoiceInteractionService.showAssistant()) voice?.startCall("power-key-island")
+                WakeRouter.wake(this, "电源键/岛") // s148:失败修复重试+兜底,绝不擅自拨号
               }
             }
             else -> {

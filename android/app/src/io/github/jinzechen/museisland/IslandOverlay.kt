@@ -403,11 +403,7 @@ class IslandOverlay(private val svc: AccessibilityService) {
         if (LockGate.blocked(ctx, "岛中间/文字")) return
         expanded = false
         RunLog.i("按钮", "你点了岛中间/文字,跳对话页对话(s117,不再开最近任务面板)")
-        if (!IslandVoiceInteractionService.showAssistant()) {
-            val i = Intent(ctx, AssistTrampolineActivity::class.java)
-                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            try { ctx.startActivity(i) } catch (e: Exception) { Log.w(TAG, "trampoline", e) }
-        }
+        WakeRouter.wake(ctx, "岛中间/文字")
         update()
     }
 

@@ -470,8 +470,8 @@ class MainActivity : Activity() {
         val autoCall = AppPrefs.autoCall(this)
         healthRow("激活自动通话", true, View.OnClickListener {
             AppPrefs.setAutoCall(this, !autoCall); buildHealth()
-        }, statusText = if (autoCall) "开着 · 长按直接拨号,点这里关"
-            else "关着（默认）· 长按进文字态手动拨,点这里开", unknown = !autoCall)
+        }, statusText = if (autoCall) "开着 · 跳长按页并自动通话,点这里关"
+            else "关着（默认）· 跳长按页文字态不自动通话,点这里开", unknown = !autoCall)
 
         val rec = checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) ==
                 PackageManager.PERMISSION_GRANTED

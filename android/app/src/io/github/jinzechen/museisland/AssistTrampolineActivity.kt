@@ -24,6 +24,19 @@ class AssistTrampolineActivity : Activity() {
 
     override fun onCreate(b: Bundle?) {
         super.onCreate(b)
+        if (intent?.getBooleanExtra("wake_fallback", false) == true) {
+            // s148可见兜底:长按页两轮没起来,明说+重试+去助理设置(HIG feedback)
+            val tv = android.widget.TextView(this)
+            tv.text = "长按页没拉起来\n\n系统还没把奶龙认成当前助理。点下面重试，或去系统设置把默认数字助理选回奶龙。"
+            tv.textSize = 17f; tv.setTextColor(0xFFFFFFFF.toInt())
+            tv.setPadding(64, 160, 64, 64)
+            val btn = android.widget.Button(this); btn.text = "重试打开长按页"
+            btn.setOnClickListener { WakeRouter.wake(this, "兜底页重试"); finish() }
+            val col = android.widget.LinearLayout(this)
+            col.orientation = android.widget.LinearLayout.VERTICAL
+            col.setBackgroundColor(0xFF101014.toInt()); col.addView(tv); col.addView(btn)
+            setContentView(col); return
+        }
         createdAt = System.currentTimeMillis()
         Log.i(TAG, "trampoline created action=" + intent?.action)
         // 焦点回调万一不来，600ms 后照样触发，不让用户对着透明页干等
