@@ -246,6 +246,7 @@ class IslandPanel(ctx: Context, private val actions: PanelActions) : FrameLayout
         inputRow.background = roundedBg(IslandColors.GLASS_FILL, dp(29).toFloat(),
             IslandColors.BORDER_SOFT, dp(1))
         inputRow.setPadding(dp(7), dp(5), dp(7), dp(5))
+        inputRow.setOnClickListener { showKeyboard() }
         if (actions.onPlus != null) {
             val plus = iconOnlyButton(ctx, "plus", "选照片或文件发给助手", IslandColors.GRAY_BTN, IslandColors.TEXT, iconDp = 22)
             plus.setOnClickListener { pressFeedback(it, actions.onInteract); actions.onPlus.invoke() }
@@ -259,6 +260,9 @@ class IslandPanel(ctx: Context, private val actions: PanelActions) : FrameLayout
             background = null
             setPadding(dp(12), dp(8), dp(8), dp(8))
             minHeight = dp(46)
+            isFocusable = true; isFocusableInTouchMode = true
+            setOnClickListener { showKeyboard() }
+            setOnFocusChangeListener { _, has -> if (has) showKeyboard() }
             setOnEditorActionListener { _, id, _ ->
                 if (id == EditorInfo.IME_ACTION_SEND) { submitInput(); true } else false
             }
@@ -273,6 +277,14 @@ class IslandPanel(ctx: Context, private val actions: PanelActions) : FrameLayout
         layoutContent(keyboard = false, sheetBottomGap = dp(8))
     }
 
+    fun showKeyboard() {
+        requestFocus()
+        post { try {
+            val imm = context.getSystemService(android.content.Context.INPUT_METHOD_SERVICE)
+                as android.view.inputmethod.InputMethodManager
+            imm.showSoftInput(input, android.view.inputmethod.InputMethodManager.SHOW_IMPLICIT)
+        } catch (ignored: Exception) {} }
+    }
     private fun submitInput() {
         val t = input.text.toString().trim()
         if (t.isEmpty()) {

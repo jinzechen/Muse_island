@@ -102,6 +102,15 @@ class WebCapsule private constructor(c: Context) {
                 try { wv.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, false) } catch (ignored: Exception) {}
                 web = wv
                 configure(wv)
+                // 划后台/杀进程后守护拉回:通话意图落盘过且10分钟内,自动重拨接上
+                try {
+                    val sp = ctx.getSharedPreferences("call_intent_persist", 0)
+                    if (sp.getBoolean("want", false) &&
+                        System.currentTimeMillis() - sp.getLong("at", 0) < 600_000) {
+                        RunLog.i("通话", "进程被杀后拉回,通话意图还在,自动重拨")
+                        main.postDelayed({ if (!IslandState.inCallNow) clickCall() }, 3000)
+                    }
+                } catch (ignored: Exception) {}
                 // 送达队列接上这个 WebView（集成）：旧 sendToOfficial 已删，
                 // 发送只认官网对话里带尾巴的新消息 id。重建 WebView 时重新 attach，
                 // transport 每次现读 web，不会指着死掉的旧实例。
@@ -157,6 +166,7 @@ class WebCapsule private constructor(c: Context) {
                 }
                 installEdgeGestures(wv)
                 wv.addJavascriptInterface(PageBridge(), "IslandBridge")
+                WebDownload.install(ctx, wv, "IslandBridge")
                 wv.addJavascriptInterface(AvatarCapture.Bridge(ctx), "IslandAnim")
                 wv.webChromeClient = object : WebChromeClient() {
                     override fun onShowFileChooser(view: WebView?,
@@ -873,7 +883,15 @@ class WebCapsule private constructor(c: Context) {
                 android.view.MotionEvent.ACTION_DOWN -> {
                     downX = e.rawX; downY = e.rawY; taken = false
                     SendQueue.onWebTouched()   // 你一上手,自动滚底立刻停
-                    band = EdgeGestures.bandOf(xDp, widthDp)
+                    band = EdgeGestures.bandOf(xDp, widthDp) ?: run {
+                        val yDp = e.rawY / d; val topDp = 92f
+                        val hDp = (if (cardH>0) cardH else 0)/d
+                        when {
+                            yDp in topDp..topDp+32f -> EdgeGestures.Swipe.TOP_IN
+                            hDp>0 && yDp in (topDp+hDp-32f)..(topDp+hDp) -> EdgeGestures.Swipe.BOTTOM_IN
+                            else -> null
+                        }
+                    }
                     if (nearEdge()) RunLog.i("按钮", "边缘探针 DOWN x=" + xDp.toInt() +
                         "dp y=" + (e.rawY / d).toInt() + "dp edgeFlags=" + e.edgeFlags +
                         " 助手带=" + (band ?: "否（归系统或网页）"))
@@ -1927,6 +1945,9 @@ class WebCapsule private constructor(c: Context) {
 
     /** JS MutationObserver 推送:页面文字/结构变了就提前轮询,替代空闲时高频全页扫描。 */
     inner class PageBridge {
+        @android.webkit.JavascriptInterface
+        fun saveDownload(name: String, mime: String, b64: String) =
+            WebDownload.saveBase64(ctx, name, b64)
         @android.webkit.JavascriptInterface
         fun pageChanged() {
             if (IslandState.inCallNow || pollInFlight) return // 通话已900ms定频,推送只添乱

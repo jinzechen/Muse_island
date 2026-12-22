@@ -192,6 +192,7 @@ class FilePickerActivity : Activity() {
             scene = scene0.copy(webMode = false)
             main.post {
                 IslandGate.setTempHidden(true, "原生选文件隐身")
+                    main.postDelayed({ if (scene == null) IslandGate.setTempHidden(false, "岛恢复看门狗") }, 15000)
                 try { hook.stealthForPicker() } catch (e: Exception) {
                     IslandGate.setTempHidden(false, "隐身失败把岛放回来"); scene = null
                     return@post
@@ -241,6 +242,8 @@ class FilePickerActivity : Activity() {
             // 选择器这时还没画出来
             main.post {
                 IslandGate.setTempHidden(true, "选文件隐身")
+                // 岛恢复看门狗:选择器回来/超时都确保岛亮回,不永久隐身
+                main.postDelayed({ if (scene == null) IslandGate.setTempHidden(false, "岛恢复看门狗") }, 15000)
                 try { hook.stealthForPicker() } catch (e: Exception) {
                     Log.w(TAG, "stealth", e)
                     IslandGate.setTempHidden(false, "隐身失败把岛放回来")

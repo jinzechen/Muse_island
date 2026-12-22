@@ -170,7 +170,7 @@ object EdgeGestures {
     const val AXIS_RATIO = 2f        // 横向分量要压过纵向两倍，斜滑不误判
     const val PROBE_DP = 72f         // 探针日志只记离边这个范围内的起手
 
-    enum class Swipe { LEFT_IN, RIGHT_IN }   // 左边缘往里 / 右边缘往里
+    enum class Swipe { LEFT_IN, RIGHT_IN, TOP_IN, BOTTOM_IN }   // 左边缘往里 / 右边缘往里
     enum class Action { BACK_TO_PANEL, COLLAPSE }
 
     // 用户定版：HyperOS 原生逻辑，两边往里都是返回。COLLAPSE 不再由
@@ -190,6 +190,10 @@ object EdgeGestures {
 
     /** 位移够不够判成立：方向要朝里、够远、够横。 */
     fun triggered(s: Swipe, dxDp: Float, dyDp: Float): Boolean {
+        if (s == Swipe.TOP_IN || s == Swipe.BOTTOM_IN) {
+            val inward = if (s == Swipe.TOP_IN) dyDp else -dyDp
+            return inward >= TRIGGER_DP && kotlin.math.abs(dyDp) >= AXIS_RATIO * kotlin.math.abs(dxDp)
+        }
         val inward = if (s == Swipe.LEFT_IN) dxDp else -dxDp
         return inward >= TRIGGER_DP && kotlin.math.abs(dxDp) >= AXIS_RATIO * kotlin.math.abs(dyDp)
     }
