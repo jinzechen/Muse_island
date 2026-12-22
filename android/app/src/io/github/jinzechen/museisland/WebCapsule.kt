@@ -700,6 +700,34 @@ class WebCapsule private constructor(c: Context) {
         }
     }
 
+    /** s209 通用取字节给全类型预览/缩略图:同源fetch带登录态,缓存私有preview/,32MB封顶。 */
+    fun fetchFileBytes(name: String, url: String, capBytes: Int = 33554432,
+                       cb: (java.io.File?) -> Unit) {
+        main.post {
+            val wv = web ?: run { cb(null); return@post }
+            val dir = java.io.File(ctx.filesDir, "preview").apply { mkdirs() }
+            val safe = name.replace(Regex("[^\\w.\\-\\u4e00-\\u9fff ]"), "_")
+            val cache = java.io.File(dir, Integer.toHexString(url.hashCode()) + "-" + safe)
+            if (cache.exists() && cache.length() > 0) { cb(cache); return@post }
+            val js = "(async()=>{try{var r=await fetch(" + org.json.JSONObject.quote(url) +
+                ",{credentials:'include'});if(!r.ok)return '';var b=await r.arrayBuffer();" +
+                "if(b.byteLength>" + capBytes + ")return 'TOOBIG';var u=new Uint8Array(b),o='';" +
+                "for(var i=0;i<u.length;i+=32768)o+=String.fromCharCode.apply(null,u.subarray(i,i+32768));" +
+                "return btoa(o);}catch(e){return '';}})()"
+            wv.evaluateJavascript(js) { v ->
+                val t = try { org.json.JSONArray("[" + (v ?: "null") + "]").optString(0) }
+                    catch (e: Exception) { "" }
+                if (t.isEmpty() || t == "TOOBIG") { cb(null); return@evaluateJavascript }
+                Thread {
+                    try {
+                        cache.writeBytes(android.util.Base64.decode(t, android.util.Base64.DEFAULT))
+                        main.post { cb(if (cache.length() > 0) cache else null) }
+                    } catch (e: Exception) { main.post { cb(null) } }
+                }.apply { isDaemon = true; start() }
+            }
+        }
+    }
+
     fun fetchFileText(url: String, cb: (String?) -> Unit) {
         main.post {
             val wv = web

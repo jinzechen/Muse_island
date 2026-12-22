@@ -312,11 +312,10 @@ class ScreenRecordService : Service() {
         super.onDestroy()
     }
 
-    // s198 root直录:su screenrecord免MediaProjection弹窗(HyperOS不认整屏config)。
-    // 单段上限180s故170s分段续录;screenrecord无音频,麦克风AAC并行,停录混流。
-    // su首次FINASU授权一次(记住后免弹窗);su失败退官方整屏弹窗并明说。
-    private fun suExec(cmd: String): Process =
-        ProcessBuilder("su", "-c", cmd).redirectErrorStream(true).start()
+    // s212 root直录:App域exec su被FINASU拒(EACCES日志实证),改watchdog
+    // root模块文件IPC代录零弹窗;模块未更新无ACK明说,官方弹窗最后兜底。
+    private fun ipcDir(): File =
+        File(getExternalFilesDir(null), "record-ipc").apply { mkdirs() }
 
     private fun startRootRecording() {
         rootMode = true; rootStop = false
@@ -326,11 +325,17 @@ class ScreenRecordService : Service() {
             val segments = ArrayList<File>()
             var micOk = false
             try {
-                // 先验su:没授权/被拒立刻退官方弹窗,不假装在录
-                val probe = suExec("id -u")
-                val uid = probe.inputStream.bufferedReader().readText().trim()
-                if (!probe.waitFor(20, java.util.concurrent.TimeUnit.SECONDS) || uid != "0")
-                    throw IllegalStateException("su未授权 uid=" + uid)
+                // 写IPC请求等root守护ACK(4秒),没ACK=模块没更新,不假装在录
+                val ipc = ipcDir()
+                File(ipc, "status.txt").delete(); File(ipc, "stop.txt").delete()
+                File(ipc, "req.txt").writeText("start " + base)
+                var ack = false
+                for (i in 0 until 40) {
+                    Thread.sleep(100)
+                    val st = try { File(ipc, "status.txt").readText() } catch (e: Exception) { "" }
+                    if (st.startsWith("recording")) { ack = true; break }
+                }
+                if (!ack) throw IllegalStateException("root守护没应答，模块需更新并软重启")
                 // 麦克风并行
                 try {
                     val mf = File(dir, base + "-mic.m4a"); micFile = mf
@@ -348,29 +353,27 @@ class ScreenRecordService : Service() {
                 ScreenRecordState.notice = null; ScreenRecordState.changed()
                 main.post { notifyNow(); main.removeCallbacks(ticker); main.postDelayed(ticker, 1000) }
                 RunLog.i("录屏", "root直录开始 麦克风=" + micOk)
-                var idx = 0
-                while (!rootStop) {
-                    val tmp = "/data/local/tmp/nl-rec-" + base + "-" + idx + ".mp4"
-                    val seg = File(dir, base + "-seg" + idx + ".mp4")
-                    val cmd = "screenrecord --size 720x1560 --bit-rate 4000000 " +
-                        "--time-limit 170 " + tmp + " & echo \$! > /data/local/tmp/nl-rec.pid; wait; " +
-                        "chmod 644 " + tmp + "; cp " + tmp + " " + seg.absolutePath +
-                        "; chmod 644 " + seg.absolutePath + "; rm -f " + tmp
-                    val t0 = System.currentTimeMillis()
-                    val proc = suExec(cmd)
-                    proc.waitFor()
-                    if (seg.exists() && seg.length() > 10_000) segments.add(seg)
-                    else if (idx == 0 && System.currentTimeMillis() - t0 < 4000)
-                        throw IllegalStateException("screenrecord没起来")
-                    idx++
+                // 等停录:root守护写status done,分段文件已在IPC目录
+                while (!rootStop) Thread.sleep(200)
+                File(ipcDir(), "stop.txt").writeText("stop")
+                for (i in 0 until 100) {
+                    Thread.sleep(200)
+                    val st = try { File(ipcDir(), "status.txt").readText() }
+                        catch (e: Exception) { "" }
+                    if (st.startsWith("done")) break
                 }
+                ipcDir().listFiles { f -> f.name.startsWith(base + "-seg") }
+                    ?.sortedBy { it.name }
+                    ?.filter { it.length() > 10_000 }
+                    ?.forEach { segments.add(it) }
+                if (segments.isEmpty()) throw IllegalStateException("root守护没产出录屏文件")
             } catch (e: Exception) {
                 RunLog.w("录屏", "root直录失败退官方弹窗:" + e.message)
                 try { micRecorder?.stop() } catch (ignored: Exception) {}
                 try { micRecorder?.release() } catch (ignored: Exception) {}
                 micRecorder = null; rootMode = false
                 ScreenRecordState.recording = false
-                ScreenRecordState.notice = "root直录没成（" + e.message + "），改走系统授权弹窗。"
+                ScreenRecordState.notice = "直录没成（" + e.message + "），改走系统授权弹窗。"
                 ScreenRecordState.changed()
                 main.post {
                     try { startActivity(Intent(this, ScreenRecordActivity::class.java)
@@ -415,10 +418,7 @@ class ScreenRecordService : Service() {
 
     private fun stopRootRecording() {
         rootStop = true
-        Thread {
-            try { suExec("kill -INT \$(cat /data/local/tmp/nl-rec.pid 2>/dev/null)").waitFor() }
-            catch (ignored: Exception) {}
-        }.apply { isDaemon = true }.start()
+        try { File(ipcDir(), "stop.txt").writeText("stop") } catch (ignored: Exception) {}
     }
 
     private fun publishToAlbum(file: File, name: String): Uri? {

@@ -100,7 +100,15 @@ class ChatStreamView(ctx: Context) : FrameLayout(ctx) {
     }
 
     /** s144 网页端文件条目：名字/地址/大小，点按下载到 Download。 */
-    class WebFile(val name: String, val url: String, val size: String) {
+    class WebFile(val name: String, val url: String, val size: String,
+                  val thumb: String = "") {
+        val ext: String get() = name.substringAfterLast('.', "").lowercase()
+        val isImage get() = ext in setOf("png","jpg","jpeg","gif","webp","bmp")
+        val isVideo get() = ext in setOf("mp4","mov","webm","mkv")
+        val isAudio get() = ext in setOf("mp3","wav","m4a","aac","ogg","flac")
+        val isText get() = isMd || ext in setOf("txt","json","csv","log","xml","html","kt","java","py","js","ts","sh","yml","yaml","toml","ini")
+        val stem: String get() = name.lowercase().substringBeforeLast('.')
+            .replace(Regex("^(markdown|md|pdf|docx?|xlsx?|pptx?|zip)[._-]"), "")
         // s192:网页卡名常无扩展名(只标MD类型),认名字/地址/大小行里的类型
         val isMd: Boolean get() {
             val n = name.lowercase(); val u = url.lowercase().substringBefore('?')
@@ -115,9 +123,12 @@ class ChatStreamView(ctx: Context) : FrameLayout(ctx) {
      * 清单签名没变不重渲染（去抖，不闪）；纯文件消息建条目藏空文本。
      * HIG：文件名中间省略保扩展名、副行带大小、命中区≥48dp、成败就近明说。
      */
+    private val seenFileStems = HashMap<String, String>()
     fun setCaptionFiles(id: String, json: String, onDownload: (WebFile) -> Unit,
         onPreview: (WebFile) -> Unit = onDownload,
-        onShare: (WebFile) -> Unit = onDownload) {
+        onShare: (WebFile) -> Unit = onDownload,
+        onThumb: ((WebFile, (android.graphics.Bitmap?) -> Unit) -> Unit)? = null,
+        onSnippet: ((WebFile, (String?) -> Unit) -> Unit)? = null) {
         val files = ArrayList<WebFile>()
         try {
             val arr = org.json.JSONArray(json)
@@ -125,10 +136,20 @@ class ChatStreamView(ctx: Context) : FrameLayout(ctx) {
                 val o = arr.optJSONObject(i) ?: continue
                 val url = o.optString("url"); if (url.isEmpty()) continue
                 files.add(WebFile(o.optString("name").ifEmpty { "download" },
-                    url, o.optString("size")))
+                    url, o.optString("size"), o.optString("thumb")))
             }
         } catch (ignored: Exception) {}
         if (files.isEmpty()) return
+        // s211 同一文件只留一张卡:跨条目/同条目按干名去重,重复上报不叠卡
+        val deduped = ArrayList<WebFile>()
+        for (f in files) {
+            val owner = seenFileStems[f.stem]
+            if (owner != null && owner != id) continue
+            if (deduped.any { it.stem == f.stem }) continue
+            seenFileStems[f.stem] = id; deduped.add(f)
+        }
+        if (deduped.isEmpty()) return
+        files.clear(); files.addAll(deduped)
         val key = "cap:" + id
         var e = entries.lastOrNull { it.key == key }
         if (e == null) {
@@ -149,8 +170,8 @@ class ChatStreamView(ctx: Context) : FrameLayout(ctx) {
                 setPadding(dp(8), dp(6), dp(14), dp(6))
                 minimumHeight = dp(56)
                 isClickable = true
-                contentDescription = "文件 " + f.name + if (f.isMd) "，点按预览，下载钮下载" else "，点按下载到 Download 文件夹"
-                setOnClickListener { if (f.isMd) onPreview(f) else onDownload(f) }
+                contentDescription = "文件 " + f.name + "，点按预览，下载钮下载，共享钮其他软件打开"
+                setOnClickListener { onPreview(f) }
             }
             // s204/s205:下载钮+共享钮贴在文件右边,点卡预览
             val btn = iconOnlyButton(context, "download",
@@ -167,12 +188,54 @@ class ChatStreamView(ctx: Context) : FrameLayout(ctx) {
                 maxLines = 1; ellipsize = android.text.TextUtils.TruncateAt.MIDDLE
             })
             col.addView(TextView(context).apply {
-                text = listOf(ext, f.size, if (f.isMd) "点按预览 · 下载钮下载" else "点按下载到 Download")
+                text = listOf(ext, f.size, "点按预览 · 下载钮下载")
                     .filter { it.isNotEmpty() }.joinToString(" · ")
                 textSize = 13f; setTextColor(IslandColors.TEXT_SEC); maxLines = 1
             })
+            // s209 卡面见内容:左56dp缩略图(真图/海报),无图类型字占位
+            val thumbBox = FrameLayout(context).apply {
+                background = roundedBg(IslandColors.GRAY_BTN_DIM, dp(12).toFloat())
+                clipToOutline = true
+            }
+            val thumbImg = android.widget.ImageView(context).apply {
+                scaleType = android.widget.ImageView.ScaleType.CENTER_CROP
+                contentDescription = f.name + " 缩略图"
+            }
+            val thumbLabel = TextView(context).apply {
+                text = if (f.isVideo) "▶" else ext.ifEmpty { "FILE" }
+                textSize = if (f.isVideo) 20f else 12f; gravity = Gravity.CENTER
+                setTextColor(IslandColors.TEXT)
+            }
+            thumbBox.addView(thumbLabel, FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
+            thumbBox.addView(thumbImg, FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
+            card.addView(thumbBox, LinearLayout.LayoutParams(dp(56), dp(56)))
+            if ((f.isImage || f.isVideo) && onThumb != null) {
+                onThumb.invoke(f) { bmp ->
+                    if (bmp != null) post {
+                        thumbImg.setImageBitmap(bmp)
+                        if (!f.isVideo) thumbLabel.visibility = GONE
+                    }
+                }
+            }
+            // s209 文本类卡内正文摘录3行,不用点开就知道长什么样
+            if (f.isText && onSnippet != null) {
+                val snip = TextView(context).apply {
+                    textSize = 12.5f; setTextColor(IslandColors.TEXT_SEC)
+                    maxLines = 3; ellipsize = android.text.TextUtils.TruncateAt.END
+                    typeface = Typeface.MONOSPACE; visibility = GONE
+                }
+                col.addView(snip)
+                onSnippet.invoke(f) { t ->
+                    if (!t.isNullOrBlank()) post {
+                        snip.text = t.replace(Regex("\\s+"), " ").trim().take(240)
+                        snip.visibility = VISIBLE
+                    }
+                }
+            }
             card.addView(col, LinearLayout.LayoutParams(0,
-                LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { leftMargin = dp(4) })
+                LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { leftMargin = dp(10) })
             card.addView(btn, LinearLayout.LayoutParams(dp(48), dp(48)))
             card.addView(shareBtn, LinearLayout.LayoutParams(dp(48), dp(48)))
             e.files.addView(card, LinearLayout.LayoutParams(

@@ -1071,6 +1071,83 @@ class AssistantSession(ctx: Context) : VoiceInteractionSession(ctx) {
         addMsg(if (pause) "录音停了，你点恢复我再开。通话不受影响。" else "录音恢复了。")
     }
 
+    /** s209 任何文件可预览:按类型分发,打不开给目录/元信息+共享出口。 */
+    private fun previewWebFile(f: ChatStreamView.WebFile) {
+        val pv = panel?.mdPreview ?: return
+        pv.onDownload = { WebCapsule.get(context).downloadFile(f.name, f.url) }
+        pv.onShare = { WebCapsule.get(context).shareFile(f.name, f.url) }
+        addMsg("正在打开预览「" + f.name + "」…")
+        if (f.isText) {
+            WebCapsule.get(context).fetchFileText(f.url) { text ->
+                if (text == null) addMsg("「" + f.name + "」预览没取到内容，点下载钮可直接下载。")
+                else if (f.isMd) pv.show(f.name, text) else pv.showText(f.name, text)
+            }
+            return
+        }
+        WebCapsule.get(context).fetchFileBytes(f.name, f.url) { file ->
+            if (file == null) {
+                pv.showInfo(f.name, "预览没取到内容（文件太大或网络问题）。\n点右上下载钮落 Download，或共享钮用其他软件打开。")
+                return@fetchFileBytes
+            }
+            Thread {
+                try {
+                    when {
+                        f.isImage -> {
+                            val bmp = android.graphics.BitmapFactory.decodeFile(file.absolutePath)
+                            panel?.post {
+                                if (bmp != null) pv.showImage(f.name, bmp)
+                                else pv.showInfo(f.name, "这张图没解出来，点共享钮用其他软件打开。")
+                            }
+                        }
+                        f.isVideo || f.isAudio -> panel?.post { pv.showVideo(f.name, file) }
+                        f.ext == "pdf" -> {
+                            val fd = android.os.ParcelFileDescriptor.open(
+                                file, android.os.ParcelFileDescriptor.MODE_READ_ONLY)
+                            val renderer = android.graphics.pdf.PdfRenderer(fd)
+                            val page = renderer.openPage(0)
+                            val bmp = android.graphics.Bitmap.createBitmap(
+                                720, (720f * page.height / page.width).toInt().coerceIn(200, 1400),
+                                android.graphics.Bitmap.Config.ARGB_8888)
+                            bmp.eraseColor(android.graphics.Color.WHITE)
+                            page.render(bmp, null, null,
+                                android.graphics.pdf.PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+                            val pages = renderer.pageCount
+                            page.close(); renderer.close(); fd.close()
+                            panel?.post { pv.showImage(f.name, bmp, "PDF 共 " + pages + " 页，这是第 1 页。") }
+                        }
+                        f.ext in setOf("zip","docx","xlsx","pptx","apk","jar") -> {
+                            val names = ArrayList<String>()
+                            java.util.zip.ZipInputStream(file.inputStream()).use { zip ->
+                                var e = zip.nextEntry
+                                while (e != null && names.size < 60) {
+                                    names.add((if (e.isDirectory) "📁 " else "· ") + e.name)
+                                    e = zip.nextEntry
+                                }
+                            }
+                            val info = f.ext.uppercase() + " · " + FilePolicy.humanBytes(file.length()) +
+                                "\n里面有：\n" + names.joinToString("\n") +
+                                "\n\n点共享钮用其他软件打开全文。"
+                            panel?.post { pv.showInfo(f.name, info) }
+                        }
+                        else -> {
+                            val head = file.inputStream().use { it.readBytes().take(4096).toByteArray() }
+                            val printable = head.count { it in 9..13 || it in 32..126 } >
+                                head.size * 0.85
+                            val info = if (printable && head.isNotEmpty())
+                                String(head, Charsets.UTF_8)
+                            else f.ext.uppercase() + " 文件 · " + FilePolicy.humanBytes(file.length()) +
+                                "\n这个类型长按页里打不开全文，点共享钮用其他软件打开，或下载钮落 Download。"
+                            panel?.post { pv.showInfo(f.name, info) }
+                        }
+                    }
+                } catch (e: Exception) {
+                    panel?.post { pv.showInfo(f.name,
+                        "预览出了岔子：" + e.javaClass.simpleName + "\n点共享钮用其他软件打开。") }
+                }
+            }.apply { isDaemon = true; start() }
+        }
+    }
+
     // ---------- 刷新 ----------
     private fun refresh() {
         if (Surface.current == SurfaceState.PANEL && !sessionKeyboardUp &&
@@ -1095,19 +1172,28 @@ class AssistantSession(ctx: Context) : VoiceInteractionSession(ctx) {
                     LinkedHashMap(IslandState.captionFilesById) })
                 panel?.chat?.setCaptionFiles(fid, fjson,
                     { f -> WebCapsule.get(context).downloadFile(f.name, f.url) },
-                    { f ->
-                        addMsg("正在打开预览「" + f.name + "」…")
-                        WebCapsule.get(context).fetchFileText(f.url) { text ->
-                            if (text == null) addMsg("「" + f.name + "」预览没取到内容，点下载钮可直接下载。")
-                            else {
-                                panel?.mdPreview?.onDownload = {
-                                    WebCapsule.get(context).downloadFile(f.name, f.url)
-                                }
-                                panel?.mdPreview?.show(f.name, text)
-                            }
+                    { f -> previewWebFile(f) },
+                    { f -> WebCapsule.get(context).shareFile(f.name, f.url) },
+                    { f, cb ->
+                        val src = f.thumb.ifEmpty { f.url }
+                        WebCapsule.get(context).fetchFileBytes(f.name, src, 4_194_304) { file ->
+                            if (file == null) cb(null)
+                            else Thread {
+                                val bmp = try {
+                                    if (f.isVideo && f.thumb.isEmpty()) {
+                                        val r = android.media.MediaMetadataRetriever()
+                                        r.setDataSource(file.absolutePath)
+                                        val b = r.getFrameAtTime(500_000)
+                                        r.release(); b
+                                    } else android.graphics.BitmapFactory.decodeFile(file.absolutePath)
+                                } catch (e: Exception) { null }
+                                panel?.chat?.post { cb(bmp) }
+                            }.apply { isDaemon = true; start() }
                         }
                     },
-                    { f -> WebCapsule.get(context).shareFile(f.name, f.url) })
+                    { f, cb ->
+                        WebCapsule.get(context).fetchFileText(f.url) { t -> cb(t) }
+                    })
         }
         // 状态过期了形象也回常态：页面冻住时头像 sha 跟状态词一起冻，
         // 只修文字不修形象，岛和面板还是会挂着一副旧活儿的样子

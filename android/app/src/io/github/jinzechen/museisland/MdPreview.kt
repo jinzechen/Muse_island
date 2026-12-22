@@ -14,6 +14,8 @@ import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
+import android.widget.ImageView
+import android.widget.VideoView
 
 /** s181 MD 渲染预览：标题/粗斜/代码/列表/引用/链接/表格行，纯原生排版。 */
 object MdRender {
@@ -89,11 +91,15 @@ object MdRender {
     }
 }
 
-/** 预览层：盖在长按页上，标题+渲染正文+下载/关闭，命中≥44。 */
+/** s209 全类型预览层(Quick Look式):文本/md渲染、图片大图、音视频内嵌播、
+ * PDF首图+页数、压缩包目录、其余元信息;下载/共享/关闭命中≥44。 */
 class MdPreviewView(ctx: Context) : FrameLayout(ctx) {
     private val title = TextView(ctx)
     private val body = TextView(ctx)
+    private val image = ImageView(ctx)
+    private val video = VideoView(ctx)
     var onDownload: () -> Unit = {}
+    var onShare: () -> Unit = {}
     var onClose: () -> Unit = {}
 
     init {
@@ -117,8 +123,11 @@ class MdPreviewView(ctx: Context) : FrameLayout(ctx) {
             IslandColors.YELLOW, Color.BLACK, iconDp = 22, stroke = 0)
         dl.setOnClickListener { onDownload() }
         head.addView(dl, LinearLayout.LayoutParams(dp(44), dp(44)))
+        val sh = iconOnlyButton(ctx, "share", "共享到其他软件打开", iconDp = 20)
+        sh.setOnClickListener { onShare() }
+        head.addView(sh, LinearLayout.LayoutParams(dp(44), dp(44)).apply { leftMargin = dp(8) })
         val close = iconOnlyButton(ctx, "chevron-down", "关闭预览", iconDp = 20)
-        close.setOnClickListener { onClose() }
+        close.setOnClickListener { hide(); onClose() }
         head.addView(close, LinearLayout.LayoutParams(dp(44), dp(44)).apply { leftMargin = dp(8) })
         col.addView(head)
         body.apply {
@@ -128,15 +137,46 @@ class MdPreviewView(ctx: Context) : FrameLayout(ctx) {
         val scroll = ScrollView(ctx).apply { addView(body) }
         col.addView(scroll, LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
+        image.apply {
+            scaleType = ImageView.ScaleType.FIT_CENTER; visibility = GONE
+            contentDescription = "文件预览图"
+        }
+        col.addView(image, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
+        video.visibility = GONE
+        col.addView(video, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
         addView(col, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
         visibility = GONE
     }
 
-    fun show(name: String, md: String) {
+    private fun reset(name: String) {
         title.text = name
-        body.text = MdRender.render(md.take(512_000))
-        visibility = VISIBLE
-        bringToFront()
+        body.visibility = VISIBLE; image.visibility = GONE
+        try { video.stopPlayback() } catch (ignored: Exception) {}
+        video.visibility = GONE
+        visibility = VISIBLE; bringToFront()
     }
-    fun hide() { visibility = GONE }
+    fun show(name: String, md: String) {
+        reset(name); body.text = MdRender.render(md.take(512_000))
+    }
+    fun showText(name: String, text: String) {
+        reset(name); body.text = text.take(512_000)
+    }
+    fun showImage(name: String, bmp: android.graphics.Bitmap, note: String = "") {
+        reset(name); body.visibility = GONE
+        image.setImageBitmap(bmp); image.visibility = VISIBLE
+        if (note.isNotEmpty()) { body.visibility = VISIBLE; body.text = note }
+    }
+    fun showVideo(name: String, file: java.io.File) {
+        reset(name); body.visibility = GONE; video.visibility = VISIBLE
+        video.setVideoPath(file.absolutePath)
+        video.setOnPreparedListener { it.isLooping = false }
+        video.start()
+    }
+    fun showInfo(name: String, info: String) { reset(name); body.text = info }
+    fun hide() {
+        try { video.stopPlayback() } catch (ignored: Exception) {}
+        visibility = GONE
+    }
 }

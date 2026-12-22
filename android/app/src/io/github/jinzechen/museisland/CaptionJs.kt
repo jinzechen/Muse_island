@@ -97,6 +97,11 @@ function __capFiles(el){var out=[],seen={};try{var as=el.querySelectorAll('a[hre
   var media=/^(IMG|VIDEO|AUDIO|SOURCE)$/.test(a.tagName);
   if(!(dl!==null||media||ext||/\/(download|downloads|attachment|attachments|files?)\//i.test(path)||href.indexOf('blob:')===0||href.indexOf('data:')===0))continue;
   if(/^(javascript:|#)/.test(href))continue;
+  // s211:类型图标img(markdown.0-hash.png等小图)不是文件本体,不上报
+  var base0='';try{base0=decodeURIComponent(path.split('/').pop()||'');}catch(e){base0=path.split('/').pop()||'';}
+  if(a.tagName==='IMG'){var r0=a.getBoundingClientRect();
+   var iconName=/^(markdown|md|pdf|docx?|xlsx?|pptx?|zip|mp4|mp3|txt|csv|json|apk)[._-]/i.test(base0);
+   if(iconName||((r0.width>0&&r0.width<=72&&r0.height<=72)&&a.closest&&a.closest('a,button,[role=button]')))continue;}
   seen[href]=1;var name=(dl||'').trim();
   // s199真名深搜:属性名>祖先文本里的文件名(含中文)>URL尾段;哈希假名不用
   function __fn(t){t=(t||'').trim().replace(/\s+/g,' ');
@@ -114,6 +119,16 @@ function __capFiles(el){var out=[],seen={};try{var as=el.querySelectorAll('a[hre
   if(!name||__hashy(name)){try{name=decodeURIComponent(path.split('/').pop()||'');}catch(e){name=path.split('/').pop()||'';}}
   if(!name)name='download';
   if(__hashy(name))name='文件';
+  // s211:卡面「真名+MD类型字」无扩展名时合成真名,不许用图标名
+  if(name==='文件'||/^(markdown|md|pdf|docx?|xlsx?|pptx?|zip)[._-]/i.test(name)){
+   var node2=a,ct2='';
+   for(var d4=0;d4<6&&node2;d4++,node2=node2.parentElement){
+    if((node2.textContent||'').length<=220)ct2=node2.textContent||'';
+    if(ct2.trim().length>=4)break;}
+   var tm=ct2.match(/\b(MD|MARKDOWN|PDF|DOCX?|XLSX?|PPTX?|TXT|CSV|JSON|ZIP|MP4|MOV|MP3|WAV|APK)\b/i);
+   var lines=ct2.split(/\n|\s{2,}/).map(function(x){return x.trim();})
+     .filter(function(x){return x.length>=2&&x.length<=80&&!/^(MD|MARKDOWN|PDF|DOCX?|XLSX?|PPTX?|TXT|CSV|JSON|ZIP|MP4|MOV|MP3|WAV|APK|PNG|JPG)$/i.test(x)&&!/^\d+(\.\d+)?\s*(B|KB|MB|GB)$/i.test(x);});
+   if(tm&&lines.length)name=lines[0].replace(/\.(md|markdown|pdf|docx?|xlsx?|pptx?|txt|csv|json|zip|mp4|mov|mp3|wav|apk)$/i,'')+'.'+(tm[1].toLowerCase()==='markdown'?'md':tm[1].toLowerCase());}
   // s192:卡名无扩展名时从卡面类型字(MD/PDF等)补扩展名,预览/下载才认得出
   if(!/\.[a-z0-9]{1,8}$/i.test(name)){var card=a,ct='';
    for(var d3=0;d3<6&&card;d3++,card=card.parentElement)ct+=' '+(card.textContent||'');
@@ -122,7 +137,16 @@ function __capFiles(el){var out=[],seen={};try{var as=el.querySelectorAll('a[hre
    if(em)name=name+'.'+(em[1].toLowerCase()==='markdown'?'md':em[1].toLowerCase());}
   var size='',p=a.parentElement;
   for(var d=0;d<3&&p;d++,p=p.parentElement){var m=(p.textContent||'').match(/(\d+(?:\.\d+)?\s*(?:B|KB|MB|GB))/i);if(m){size=m[1].replace(/\s+/g,'');break;}}
-  out.push({name:name.slice(0,120),url:href,size:size});if(out.length>=12)break;}}catch(e){}return out;}
+  var thumb='';try{var im=a.tagName==='IMG'?a:(a.querySelector?a.querySelector('img[src]'):null);
+   if(im){var ir=im.getBoundingClientRect();
+    if(ir.width>72||ir.height>72)thumb=im.currentSrc||im.src||'';}
+   if(!thumb&&a.tagName==='VIDEO')thumb=a.poster||'';}catch(e){}
+  var stem=name.toLowerCase().replace(/\.[a-z0-9]+$/,'').replace(/^(markdown|md|pdf|docx?|xlsx?|pptx?|zip)[._-]/,'');
+  var dup=false;for(var oi=0;oi<out.length;oi++){
+   var os=out[oi].name.toLowerCase().replace(/\.[a-z0-9]+$/,'').replace(/^(markdown|md|pdf|docx?|xlsx?|pptx?|zip)[._-]/,'');
+   if(os===stem||out[oi].url===href){dup=true;break;}}
+  if(dup)continue;
+  out.push({name:name.slice(0,120),url:href,size:size,thumb:thumb});if(out.length>=12)break;}}catch(e){}return out;}
 window.__nlCapScan=function(){try{
  if(!window.IslandBridge||!document.body)return;
  var now=Date.now();if(now-__capLastScan<350)return;__capLastScan=now;
