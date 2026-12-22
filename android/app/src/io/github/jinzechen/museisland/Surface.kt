@@ -164,10 +164,10 @@ class SinglePageGuard {
  * UI 手势冲突、tap 仍是激活控件。
  */
 object EdgeGestures {
-    const val EDGE_DP = 72f          // 离边这么宽起手都算判定带
+    const val EDGE_DP = 36f // v43 学AOSP EdgeBack:边缘带窄(系统约一指宽),72太敏感误退          // 离边这么宽起手都算判定带
     const val SLOP_DP = 6f           // 位移过这个数开始判方向
-    const val CLAIM_DP = 16f         // 朝里横移过这个数就接管
-    const val AXIS_RATIO = 1.15f     // 横向压过纵向这么多才算横滑
+    const val CLAIM_DP = 32f // 学ItemTouchHelper:过半/长距才认,16太短         // 朝里横移过这个数就接管
+    const val AXIS_RATIO = 1.6f     // 横向压过纵向这么多才算横滑
     const val PROBE_DP = 72f         // 探针日志只记离边这个范围内的起手
 
     enum class Swipe { LEFT_IN, RIGHT_IN, TOP_IN, BOTTOM_IN }

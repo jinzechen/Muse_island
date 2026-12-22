@@ -161,7 +161,7 @@ object FilePolicy {
         "application/vnd.openxmlformats-officedocument.presentationml.presentation",
         "application/rtf", "text/rtf")
 
-    const val MAX_VIDEO_BYTES = 24L * 1024 * 1024  // 视频过桥上限，明说不装
+    const val MAX_VIDEO_BYTES = 128L * 1024 * 1024 // chunked bridge streaming, auto, no user compression  // 视频过桥上限，明说不装
 
     /** 选择器 MIME 表。上游 v40：以前只有图片通配+文档，图库里视频
      *  根本不显示（真机反馈）。图片/视频/音频通配 + 文档逐个列。 */

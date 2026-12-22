@@ -934,7 +934,7 @@ object SendQueue {
      *  挂新条,所以隔着滚三次,离底多少进日志。 */
     private var scrollGen = 0
     /** 你上手翻了,自动滚底这一代作废,不跟你抢屏幕。 */
-    fun onWebTouched() { scrollGen++ }
+    fun onWebTouched() { scrollGen++; suppressChooserUntil = 0L } // user touch: web + upload must open
     fun onWebRevealed() {
         val t = transport ?: return
         val gen = ++scrollGen
@@ -954,6 +954,22 @@ object SendQueue {
     }
 
     /** 截图按发送号拉取，全局图片槽拆掉了，两次发送挨得近也不会串图。 */
+    /** Chunked file bridge: JS pulls 3MB slices, big files stream
+     *  into a Blob without one giant base64 string. */
+    fun bridgeFileChunk(id: String, offset: Long, len: Int): String {
+        val name = synchronized(lock) { entries.firstOrNull { it.id == id }?.imageName ?: "" }
+        if (name.isEmpty()) return ""
+        return try {
+            java.io.RandomAccessFile(File(dir, name), "r").use { raf ->
+                if (offset >= raf.length()) return ""
+                raf.seek(offset)
+                val n = minOf(len.toLong(), raf.length() - offset).toInt()
+                val buf = ByteArray(n); raf.readFully(buf)
+                Base64.encodeToString(buf, Base64.NO_WRAP)
+            }
+        } catch (e: Exception) { "" }
+    }
+
     fun bridgeImage(id: String): String {
         val name = synchronized(lock) { entries.firstOrNull { it.id == id }?.imageName ?: "" }
         if (name.isEmpty()) return ""

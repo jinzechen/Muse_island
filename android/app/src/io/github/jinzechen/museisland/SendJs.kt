@@ -545,6 +545,18 @@ async function waitFor(fn,timeout,step){
  return fn();
 }
 function fileFromBridge(){
+ var total=(ATTACH&&ATTACH.bytes)||0, parts=[], off=0, CH=3145728;
+ if(total>0&&window.IslandBridge.sendFileChunk){
+  while(off<total){
+   var b64=''; try{b64=window.IslandBridge.sendFileChunk(ID,off,CH)||'';}catch(e){}
+   if(!b64)break;
+   var bin=atob(b64),a=new Uint8Array(bin.length);
+   for(var i=0;i<bin.length;i++)a[i]=bin.charCodeAt(i);
+   parts.push(a); off+=a.length;
+  }
+  if(off!==total)log('bridge-chunks='+off+'/'+total);
+  return new File(parts,ATTACH.name,{type:ATTACH.mime});
+ }
  var b64='';
  try{b64=window.IslandBridge.sendFile(ID)||'';}catch(e){}
  if(!b64)return null;

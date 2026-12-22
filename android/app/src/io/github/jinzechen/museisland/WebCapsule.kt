@@ -937,10 +937,10 @@ class WebCapsule private constructor(c: Context) {
                 if (band != null && EdgeGestures.judge(band, dx, dy) ==
                     EdgeGestures.Verdict.CLAIM) return "边缘带" + band
                 // 全屏横滑：任意起手，横移 48dp 且横向 1.5 倍于纵向
-                if (ax >= 48f && ax >= 1.5f * ay) return if (dx > 0) "全屏左→右" else "全屏右→左"
+                if (ax >= 96f && ax >= 2.0f * ay) // v43 全屏横滑收窄:96dp+横向2倍 return if (dx > 0) "全屏左→右" else "全屏右→左"
                 // 误退收窄：只认最底部边缘 40dp 内起手（导航行/输入框
                 // 一带，正常滚动不在这起手）+上移 64dp+纵向 2.2 倍
-                if (hDp > 0 && sy >= topDp + hDp - 40f && dy <= -64f &&
+                if (hDp > 0 && sy >= topDp + hDp - 28f && dy <= -96f &&
                     ay >= 2.2f * ax) return "底部边缘上滑"
                 return null
             }
@@ -2162,6 +2162,9 @@ class WebCapsule private constructor(c: Context) {
 
         @android.webkit.JavascriptInterface
         fun sendFile(id: String): String = SendQueue.bridgeImage(id)
+        @android.webkit.JavascriptInterface
+        fun sendFileChunk(id: String, offset: Long, len: Int): String =
+            SendQueue.bridgeFileChunk(id, offset, len)
 
         @android.webkit.JavascriptInterface
         fun sendAttachSeen(id: String, json: String) { SendQueue.bridgeAttachSeen(id, json) }
