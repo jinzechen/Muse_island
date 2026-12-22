@@ -139,9 +139,10 @@ class AssistantSession(ctx: Context) : VoiceInteractionSession(ctx) {
             }
             kbCandidate = null
         } else kbCandidate = null
-        // v50 键盘让位:面板/网页两态键盘起坞整排 GONE,落下恢复
+        // v50面板态键盘起坞GONE落下恢复;s148网页态坞恒GONE只留网页
         sessionKeyboardUp = up0
-        if (Surface.current == SurfaceState.PANEL || web0)
+        if (web0) dock?.visibility = View.GONE
+        else if (Surface.current == SurfaceState.PANEL)
             dock?.visibility = if (up0) View.GONE else View.VISIBLE
         if (up0 && up0 == keyboardUpNow && lastAppliedIme > dp(80) &&
             kotlin.math.abs(ime - lastAppliedIme) < dp(56)) return // s70候选条小抖冻结
@@ -176,35 +177,24 @@ class AssistantSession(ctx: Context) : VoiceInteractionSession(ctx) {
                 " 窗口表=" + ImeWatch.heightPx + ") " + why)
             WebCapsule.get(context).micYieldForKeyboard(up)
         }
-        if (web && up) {
+        // s148网页态只留网页本身(学Kongbai一处max公式):坞/能量恒撤,
+        // webInset=bottomBase=max(ime,真导航栏),键盘起=ime零座位不变,
+        // 落下只让导航栏,160dp座位全归网页。面板态坞照旧。
+        if (web) {
             dock?.visibility = View.GONE
             webEnergy?.visibility = View.GONE
             for (e in listOf(webEdgeLeft, webEdgeRight)) e?.let {
                 val lp = it.layoutParams as FrameLayout.LayoutParams
-                lp.bottomMargin = ime + dp(76); it.layoutParams = lp // s69 同上
+                lp.bottomMargin = if (up) ime + dp(76) else dp(240); it.layoutParams = lp
             }
-            val webInset = state.imePx // s112零座位
+            val webInset = PanelMetrics.bottomBase(context, ime, nav)
             WebCapsule.get(context).setWebSafeInsets(state.safeLeftPx, state.safeRightPx)
             WebCapsule.get(context).setWebBottomInset(webInset)
-            // 底带只留上带：下沿收到键盘上沿上方，键盘区不画底
             updateBackdropBand(rootH, webInset)
         } else {
             dock?.visibility = if (up) View.GONE else View.VISIBLE
-            webEnergy?.visibility = if (web && !up) View.VISIBLE else View.GONE
-            for (e in listOf(webEdgeLeft, webEdgeRight)) e?.let {
-                val lp = it.layoutParams as FrameLayout.LayoutParams
-                if (lp.bottomMargin != dp(240)) { lp.bottomMargin = dp(240); it.layoutParams = lp }
-            }
-            webEnergy?.layoutParams = FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.MATCH_PARENT, dp(PanelMetrics.WEB_ENERGY_H_DP)).apply {
-                gravity = android.view.Gravity.BOTTOM
-                leftMargin = dp(20); rightMargin = dp(20)
-                bottomMargin = PanelMetrics.bottomBase(context, ime, nav) +
-                    dp(PanelMetrics.DOCK_BOTTOM_DP + PanelMetrics.DOCK_H_DP + 6)
-            }
-            val webInset = PanelMetrics.bottomBase(context, ime, nav) +
-                dp(PanelMetrics.DOCK_BOTTOM_DP + PanelMetrics.DOCK_H_DP + 6 +
-                    PanelMetrics.WEB_ENERGY_H_DP + 6)
+            webEnergy?.visibility = View.GONE
+            val webInset = PanelMetrics.bottomBase(context, ime, nav)
             WebCapsule.get(context).setWebSafeInsets(state.safeLeftPx, state.safeRightPx)
             WebCapsule.get(context).setWebBottomInset(webInset)
             updateBackdropBand(rootH, webInset)
@@ -672,14 +662,14 @@ class AssistantSession(ctx: Context) : VoiceInteractionSession(ctx) {
                 }
                 SurfaceState.WEB -> {
                     if (!selfShowing) false else {
-                        // 岛和坞之间整块是网页：面板、光、字幕、电平全退，
-                        // 返回/收起的文字没了，边缘手势和坞是回路
+                        // s148岛下整块是网页,只保留网页本身:面板、光、
+                        // 坞、能量条全退,回路靠边缘手势/返回键回长按页
                         panel?.visibility = View.INVISIBLE
                         glow?.visibility = View.INVISIBLE
-                        dock?.visibility = View.VISIBLE
+                        dock?.visibility = View.GONE
                         updateBackdropBand(outer?.height ?: 0, -1)
                         webBackdrop?.visibility = View.VISIBLE
-                        webEnergy?.visibility = View.VISIBLE
+                        webEnergy?.visibility = View.GONE
                         webEdgeLeft?.visibility = View.VISIBLE
                         webEdgeRight?.visibility = View.VISIBLE
                         webEdgeTop?.visibility = View.INVISIBLE // 下滑退出不用，上带不吃触摸
@@ -690,9 +680,9 @@ class AssistantSession(ctx: Context) : VoiceInteractionSession(ctx) {
                         val wc = WebCapsule.get(context)
                         wc.revealWeb("进网页态:" + why) { r ->
                             if (!r.ok) RunLog.w("网页", "网页态露出没成功(" + r.stage +
-                                "),提示层在,坞和能量条照常")
+                                "),提示层在,边缘手势回长按页")
                         }
-                        RunLog.i("网页", "网页态：岛和坞之间整块是网页，通话没动 | 健康=" +
+                        RunLog.i("网页", "网页态：岛下整块是网页,只留网页本身，通话没动 | 健康=" +
                             wc.pageHealthReason())
                         outer?.requestLayout(); true
                     }
@@ -1050,6 +1040,11 @@ class AssistantSession(ctx: Context) : VoiceInteractionSession(ctx) {
         if (Surface.current == SurfaceState.PANEL && sessionKeyboardUp &&
             dock?.visibility == View.VISIBLE)
             dock?.visibility = View.GONE
+        // s148网页态巡检自愈:坞/能量条漏摆出来撤下,只留网页
+        if (Surface.current == SurfaceState.WEB) {
+            if (dock?.visibility == View.VISIBLE) dock?.visibility = View.GONE
+            if (webEnergy?.visibility == View.VISIBLE) webEnergy?.visibility = View.GONE
+        }
         val snap = IslandPhase.snapshot()
         panel?.update(snap)
         dock?.syncFromPhase()

@@ -477,8 +477,10 @@ class IslandOverlay(private val svc: AccessibilityService) {
             val screenOn = try { (svc.getSystemService(Context.POWER_SERVICE) as android.os.PowerManager).isInteractive } catch (e: Exception) { true }
             avatarView?.setActive(screenOn)
             val callView = callAvatar
-            val showCall = rightGate.offer(true,
-                System.currentTimeMillis()) // s132双形象常驻,不随callActive撤右形象
+            // s150右形象非通话不显示:通话/拨号意图才出现(立即),
+            // 非通话稳定600ms撤下防闪;岛几何通话时一像素不动
+            val showCall = rightGate.offer(snap.inCall || IslandPhase.callIntent,
+                System.currentTimeMillis())
             if (callView != null) {
                 if (showCall) {
                     callView.setClip(AvatarClip.CALL)
