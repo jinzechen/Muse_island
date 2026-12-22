@@ -61,7 +61,8 @@ class PenCropView(ctx: Context, private val frame: AssistCapture.Capture) : View
 
     /** 一圈的结果。crop 是裁剪用的包围盒（已外扩、已夹进截图），其余给日志和提示。 */
     data class Selection(val cropInBitmap: Rect, val pointSelect: Boolean,
-                         val closed: Boolean, val strokePoints: Int)
+                         val closed: Boolean, val strokePoints: Int,
+                         val polygon: List<PointF> = emptyList())
 
     private val bmp: Bitmap = frame.bitmap
     private val d = resources.displayMetrics.density
@@ -286,21 +287,38 @@ class PenCropView(ctx: Context, private val frame: AssistCapture.Capture) : View
         var l = Float.MAX_VALUE; var t = Float.MAX_VALUE
         var r = -Float.MAX_VALUE; var b = -Float.MAX_VALUE
         for (p in pts) { l = min(l, p.x); t = min(t, p.y); r = max(r, p.x); b = max(b, p.y) }
-        val closed = pts.size >= 8 &&
-            hypot(pts.first().x - pts.last().x, pts.first().y - pts.last().y) <= 56f * d
-        // 画太小当点选：点一下或小涂一团，都是「就这儿」，给一圈看得清的范围
-        if (r - l < 36f * d && b - t < 36f * d) {
+        val gap = hypot(pts.first().x - pts.last().x, pts.first().y - pts.last().y)
+        val closed = pts.size >= 10 && gap <= max(28f * d, min(r - l, b - t) * 0.35f)
+        // s160画太小当点选,识别圈收小:半宽88->56dp
+        if (r - l < 24f * d && b - t < 24f * d) {
             val cx = (l + r) / 2f; val cy = (t + b) / 2f
-            val half = 88f * d
+            val half = 56f * d
             val rect = clampShift(Rect((cx - half).toInt(), (cy - half).toInt(),
                 (cx + half).toInt(), (cy + half).toInt()))
             return Selection(rect, pointSelect = true, closed = false, strokePoints = pts.size)
         }
-        // 包围盒外扩 16dp，圈边上的字不被切碎；划一条线（下划线式）时
-        // 薄的那边补到至少 76dp，不然裁出来是一条缝，模型什么都看不见
-        val pad = 16f * d
+        // s160收紧触发:须真围住一块(异形凹形可过,弧线/直线/误触不过),
+        // 不达标不传,留在圈选重画
+        var pathLen = 0f; var area2 = 0f
+        for (i in pts.indices) {
+            val a = pts[i]; val c = pts[(i + 1) % pts.size]
+            area2 += a.x * c.y - c.x * a.y
+            if (i > 0) pathLen += hypot(a.x - pts[i - 1].x, a.y - pts[i - 1].y)
+        }
+        val polyArea = abs(area2) / 2f
+        val boxArea = (r - l) * (b - t)
+        if (!closed || pathLen < 90f * d || r - l < 28f * d || b - t < 28f * d ||
+            boxArea <= 0f || polyArea < boxArea * 0.15f) {
+            RunLog.i("笔圈", "这一笔没围住,不传重画 点=" + pts.size +
+                " 路程dp=" + (pathLen / d).toInt() + " 框dp=" + ((r - l) / d).toInt() +
+                "x" + ((b - t) / d).toInt() + " 首尾距dp=" + (gap / d).toInt() +
+                " 面积比=" + if (boxArea > 0) String.format("%.2f", polyArea / boxArea) else "-")
+            return null
+        }
+        // 包围盒外扩 8dp(识别圈收小);薄边补到至少 48dp
+        val pad = 8f * d
         var rect = RectF(l - pad, t - pad, r + pad, b + pad)
-        val minSide = 76f * d
+        val minSide = 48f * d
         if (rect.width() < minSide) {
             val cx = rect.centerX(); rect.left = cx - minSide / 2; rect.right = cx + minSide / 2
         }
@@ -310,7 +328,8 @@ class PenCropView(ctx: Context, private val frame: AssistCapture.Capture) : View
         val out = Rect(rect.left.toInt(), rect.top.toInt(), rect.right.toInt(), rect.bottom.toInt())
         if (!out.intersect(0, 0, bmp.width, bmp.height) || out.width() <= 8 || out.height() <= 8)
             return null
-        return Selection(out, pointSelect = false, closed = closed, strokePoints = pts.size)
+        return Selection(out, pointSelect = false, closed = closed, strokePoints = pts.size,
+            polygon = ArrayList(pts))
     }
 
     /** 贴边点选时整圈往屏里挪，不把圈压扁。 */
@@ -346,7 +365,7 @@ class PenCropController(
         /** 按隐身前的样子把面板/顶栏放回来。 */
         fun restorePageChromeAfterCrop()
         /** 确认了：用这一帧和这个框发分析。调用前圈选层已撤、面板已回来。 */
-        fun cropAnalyze(frame: AssistCapture.Capture, crop: Rect)
+        fun cropAnalyze(frame: AssistCapture.Capture, crop: Rect, polygon: List<PointF>)
         fun cropTell(msg: String)
     }
 
@@ -491,7 +510,7 @@ class PenCropController(
         val rect = Rect(sel.cropInBitmap)
         RunLog.i("笔圈", "确认分析 框=" + rect + " 帧时刻=" + f.at + " 点选=" + sel.pointSelect)
         exit("松手即传")
-        host.cropAnalyze(f, rect)
+        host.cropAnalyze(f, rect, sel.polygon)
     }
 
     // ---------- 退路：取消、返回、无操作、切网页、收起、挂断全走这一扇门 ----------

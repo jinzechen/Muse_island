@@ -639,7 +639,7 @@ function dispatchPaste(target,file,text){
   return true;
  }catch(e){return false;}
 }
-function insertText(c,text){
+async function insertText(c,text){
  // s114原生点框+剪贴板粘贴优先,编辑器真认才算
  try{var r0=c.getBoundingClientRect();
   if(window.IslandBridge&&window.IslandBridge.nativeTap&&r0.width>0){
@@ -650,9 +650,15 @@ function insertText(c,text){
    var pr=window.IslandBridge.nativePaste(text);
    log('native-paste '+pr);
    if(String(pr).indexOf('ok=1')!==0)log('native-paste ok=0,走合成插入兜底');
-   var got0=window.__miNorm(window.__miComposerText(c));
-   if(got0.indexOf(ID)>=0)return true;
-   log('native-paste未被编辑器认,走合成兜底(日志标明)');
+   for(var pw=0;pw<6;pw++){
+    var got0=window.__miNorm(window.__miComposerText(c));
+    if(got0.indexOf(ID)>=0){
+     if(got0.length<=window.__miNorm(text).length*1.3){log('native-paste落地 len='+got0.length);return true;}
+     log('native-paste已重复 len='+got0.length+',清框合成一份');break;
+    }
+    await sleep(100);
+   }
+   log('native-paste未落地,走合成兜底(日志标明)');
   }}catch(e){log('native-paste err '+e);}
  c.focus();
  // v50 s97:程序化填字网页可能不认,发送钮假启用/点了不提交。填前
@@ -665,7 +671,7 @@ function insertText(c,text){
   var desc=Object.getOwnPropertyDescriptor(proto,'value');
   if(desc&&desc.set)desc.set.call(c,text);else c.value=text;
   try{c.setSelectionRange(text.length,text.length);}catch(e){}
-  c.dispatchEvent(new InputEvent('input',{bubbles:true,inputType:'insertText',data:text}));
+  c.dispatchEvent(new InputEvent('input',{bubbles:true,inputType:'insertText'}));
   c.dispatchEvent(new Event('change',{bubbles:true}));
  }else{
   try{
@@ -675,7 +681,7 @@ function insertText(c,text){
    document.execCommand('insertText',false,text);
   }catch(e){}
   // s114删textContent假填:塞不进就insert-failed明说
-  c.dispatchEvent(new InputEvent('input',{bubbles:true,inputType:'insertText',data:text}));
+  c.dispatchEvent(new InputEvent('input',{bubbles:true,inputType:'insertText'}));
  }
  // 塞没塞进去看尾巴和长度量级,不看"长度大于零"(框里有旧草稿也会大于零)
  var got=window.__miNorm(window.__miComposerText(c));
@@ -873,7 +879,7 @@ function findSendButton(c){
    reuse=d2.length>0;
   }
   if(!reuse){
-   if(!insertText(composer,TEXT)){done('failed','insert-failed',
+   if(!(await insertText(composer,TEXT))){done('failed','insert-failed',
     {gotLen:window.__miNorm(window.__miComposerText(composer)).length});return;}
    log('inserted len='+TEXT.length);
   }else{log('reusing-own-draft');composer.focus();

@@ -1320,7 +1320,8 @@ object SendQueue {
 
     private fun jpegOf(bmp: Bitmap, crop: Rect?): ByteArray {
         var src = bmp
-        if (crop != null) {
+        // s161异形蒙版图已是crop尺寸,不二次裁
+        if (crop != null && !(bmp.width == crop.width() && bmp.height == crop.height())) {
             val r = Rect(crop)
             if (r.intersect(0, 0, bmp.width, bmp.height) && r.width() > 8 && r.height() > 8)
                 src = Bitmap.createBitmap(bmp, r.left, r.top, r.width(), r.height())

@@ -451,12 +451,12 @@ class WebCapsule private constructor(c: Context) {
      *  闲置时别的VoIP(微信/QQ)通信态绝不碰。watchdog到期自停,不常驻。 */
     private fun maintainAudioMode() {
         val active = IslandState.inCallNow || callActive() || IslandPhase.callIntent
-        VolumeKeys.callActive = active
+        VolumeKeys.callActive = active; if (active) VolumeKeys.ensureAudible(ctx)
         if (active) audioWatchdogUntil = System.currentTimeMillis() + 15_000
         if (audioWatchdog == null && System.currentTimeMillis() < audioWatchdogUntil) {
             val r = object : Runnable { override fun run() {
                 val act = IslandState.inCallNow || callActive() || IslandPhase.callIntent
-                VolumeKeys.callActive = act
+                VolumeKeys.callActive = act; if (act) VolumeKeys.ensureAudible(ctx)
                 if (act) { audioWatchdogUntil = System.currentTimeMillis() + 15_000
                     releaseAudioChannel("watchdog250ms-本进程通话") }
                 else if (System.currentTimeMillis() < audioWatchdogUntil)
@@ -950,13 +950,13 @@ class WebCapsule private constructor(c: Context) {
     private fun applyInsetMargin() {
         val wv = web ?: return
         val lp = wv.layoutParams as? android.widget.FrameLayout.LayoutParams ?: return
-        if (lp.topMargin != -webBottomInsetPx) {
-            lp.topMargin = -webBottomInsetPx
-            lp.bottomMargin = -webBottomInsetPx
+        if (lp.topMargin != 0 || lp.bottomMargin != webBottomInsetPx) {
+            lp.topMargin = 0
+            lp.bottomMargin = webBottomInsetPx
             wv.layoutParams = lp
         }
         if (lastWinH > 0) cardH = lastWinH
-        RunLog.i("布局", "网页上移避键盘 上移=" + webBottomInsetPx +
+        RunLog.i("布局", "网页留键盘空间 底内缩=" + webBottomInsetPx +
             " h=" + cardH + " 窗高恒定=" + lastWinH)
     }
     fun setWebBottomInset(px: Int) {
@@ -980,13 +980,19 @@ class WebCapsule private constructor(c: Context) {
      * 得到，键盘起来跟着同一对 insets 走。岛冻结布局没动，这里只读它
      * 实际多高。
      */
+    /** 用户定版:网页顶到状态栏下面,键盘空间直接留出(bottomMargin正号缩可视区)。
+     *  双负margin会把MATCH_PARENT子视图拉长2x inset,底边落屏外被键盘挡(v58病)。 */
+    private fun webTopPx(): Int {
+        val id = ctx.resources.getIdentifier("status_bar_height", "dimen", "android")
+        return if (id > 0) ctx.resources.getDimensionPixelSize(id)
+            else (40 * ctx.resources.displayMetrics.density).toInt()
+    }
+
     private fun layoutCard(): Boolean {
         val wv = web ?: return false
         val wm = ctx.getSystemService(Context.WINDOW_SERVICE) as WindowManager
         val dm = ctx.resources.displayMetrics
-        val islandH = IslandGate.islandHeightPx
-        val top = maxOf(if (islandH > 0) islandH else (88 * dm.density).toInt(),
-            (80 * dm.density).toInt()) + (4 * dm.density).toInt()
+        val top = webTopPx()
         // 真屏尺寸,不用 resources 的 dm:它扣掉状态栏和导航条(
         // 真机图:网页八成处就停,底下露出桌面,差的正是那两截)
         val real = android.graphics.Point(dm.widthPixels, dm.heightPixels)
@@ -1024,7 +1030,7 @@ class WebCapsule private constructor(c: Context) {
         wv.layoutParams = android.widget.FrameLayout.LayoutParams(
             android.widget.FrameLayout.LayoutParams.MATCH_PARENT,
             android.widget.FrameLayout.LayoutParams.MATCH_PARENT).apply {
-            topMargin = -webBottomInsetPx; bottomMargin = -webBottomInsetPx }
+            topMargin = 0; bottomMargin = webBottomInsetPx }
         wm.updateViewLayout(root, p)
         // exclusion 照样设，免费的：探针判断 HyperOS 大概率不认（左右边缘
         // 归小米 FSG），认了是赚、不认不亏，正确性不押在它身上。AOSP 每边
@@ -1337,11 +1343,7 @@ class WebCapsule private constructor(c: Context) {
         main.post {
             val wv = web ?: return@post
             if (!borrowed) return@post
-            val dm = ctx.resources.displayMetrics
-            val islandH = IslandGate.islandHeightPx
-            val top = maxOf(if (islandH > 0) islandH else (88 * dm.density).toInt(),
-                (80 * dm.density).toInt()) + (4 * dm.density).toInt()
-            val y = rawY - top + webBottomInsetPx // 网页上移,本地坐标加回
+            val y = rawY - webTopPx()
             if (y < 0) return@post
             val now = android.os.SystemClock.uptimeMillis()
             try {
@@ -1355,11 +1357,7 @@ class WebCapsule private constructor(c: Context) {
         main.post {
             val wv = web ?: return@post
             if (!borrowed) return@post
-            val dm = ctx.resources.displayMetrics
-            val islandH = IslandGate.islandHeightPx
-            val top = maxOf(if (islandH > 0) islandH else (88 * dm.density).toInt(),
-                (80 * dm.density).toInt()) + (4 * dm.density).toInt()
-            val x = rawX; val y = rawY - top + webBottomInsetPx // 网页上移 + webBottomInsetPx // 网页上移,本地坐标加回
+            val x = rawX; val y = rawY - webTopPx()
             if (y < 0) return@post
             val now = android.os.SystemClock.uptimeMillis()
             try {
@@ -1746,10 +1744,10 @@ class WebCapsule private constructor(c: Context) {
                 try {
                     val lp = wv.layoutParams as? android.widget.FrameLayout.LayoutParams
                     if (lp == null || cardH <= 0) { then(); return }
-                    lp.bottomMargin = -webBottomInsetPx + 1; wv.layoutParams = lp
+                    lp.bottomMargin = webBottomInsetPx + 1; wv.layoutParams = lp
                     wv.postOnAnimation {
                         try {
-                            lp.bottomMargin = -webBottomInsetPx; wv.layoutParams = lp
+                            lp.bottomMargin = webBottomInsetPx; wv.layoutParams = lp
                             wv.onResume(); wv.resumeTimers(); wv.requestLayout()
                             wv.postInvalidateOnAnimation()
                         } catch (ignored: Exception) {}
@@ -1790,10 +1788,10 @@ class WebCapsule private constructor(c: Context) {
                 try {
                     val lp = wv.layoutParams as? android.widget.FrameLayout.LayoutParams
                     if (lp == null || cardH <= 0) { then(); return }
-                    lp.bottomMargin = -webBottomInsetPx + cardH / 3; wv.layoutParams = lp
+                    lp.bottomMargin = webBottomInsetPx + cardH / 3; wv.layoutParams = lp
                     main.postDelayed({
                         try {
-                            lp.bottomMargin = -webBottomInsetPx; wv.layoutParams = lp
+                            lp.bottomMargin = webBottomInsetPx; wv.layoutParams = lp
                             wv.onResume(); wv.resumeTimers(); wv.requestLayout()
                             wv.postInvalidateOnAnimation()
                         } catch (ignored: Exception) {}

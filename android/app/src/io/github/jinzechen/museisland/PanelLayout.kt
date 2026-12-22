@@ -66,7 +66,7 @@ class DockActions(
 )
 
 object PanelMetrics {
-    const val SHEET_FRACTION = 0.67f // s154瘦身:对话框多占
+    const val SHEET_FRACTION = 0.54f // Siri紧凑底卡约半屏
     const val DOCK_H_DP = 68 // s154
     const val DOCK_BOTTOM_DP = 10 // s154     // 距 bottomBase
     const val INPUT_H_DP = 52 // s154
@@ -327,7 +327,7 @@ class IslandPanel(ctx: Context, private val actions: PanelActions) : FrameLayout
         if (screenH <= 0) screenH = resources.displayMetrics.heightPixels
         val base = PanelMetrics.bottomBase(context, ime, nav)
         val keyboard = ime > dp(80)
-        val sheetBottomGap = if (keyboard) 0 else dp(8)
+        val sheetBottomGap = if (keyboard) 0 else dp(12)
         var height = (screenH * PanelMetrics.SHEET_FRACTION).toInt() - sheetBottomGap
         if (keyboard) {
             // 顶边夹在状态栏下面：少掉的高度从对话里扣，输入和坞纹丝不动
@@ -337,7 +337,7 @@ class IslandPanel(ctx: Context, private val actions: PanelActions) : FrameLayout
         val lp = (layoutParams as? LayoutParams) ?: LayoutParams(LayoutParams.MATCH_PARENT, height)
         lp.width = LayoutParams.MATCH_PARENT; lp.height = height
         lp.gravity = Gravity.BOTTOM
-        lp.leftMargin = dp(8); lp.rightMargin = dp(8)
+        lp.leftMargin = dp(12); lp.rightMargin = dp(12)
         lp.bottomMargin = base + sheetBottomGap
         layoutParams = lp
         if (keyboard != keyboardMode) {

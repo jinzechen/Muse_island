@@ -237,8 +237,8 @@ class AssistantSession(ctx: Context) : VoiceInteractionSession(ctx) {
      */
     private fun updateBackdropBand(heightPx: Int, bottomInsetPx: Int) {
         if (bottomInsetPx >= 0) lastWebInsetPx = bottomInsetPx
-        val islandH = IslandGate.islandHeightPx
-        val top = maxOf(if (islandH > 0) islandH else dp(88), dp(80)) + dp(4)
+        val sbId = context.resources.getIdentifier("status_bar_height", "dimen", "android")
+        val top = if (sbId > 0) context.resources.getDimensionPixelSize(sbId) else dp(40)
         val bottom = if (heightPx > 0 && lastWebInsetPx >= 0)
             heightPx - lastWebInsetPx else Int.MAX_VALUE
         webBackdrop?.setWebBand(top, bottom)
@@ -989,9 +989,32 @@ class AssistantSession(ctx: Context) : VoiceInteractionSession(ctx) {
                 if (Surface.current == SurfaceState.CROP)
                     Surface.go(cropReturn, "圈选自己退了")
             }
-            override fun cropAnalyze(frame: AssistCapture.Capture, crop: Rect) {
-                // 松手即传：图和树都是圈选那一次捕获的，不回头读任何全局槽
-                enqueueAnalysis(frame, crop)
+            override fun cropAnalyze(frame: AssistCapture.Capture, crop: Rect,
+                                     polygon: List<android.graphics.PointF>) {
+                // s161异形圈选:按多边形蒙版裁,圈外深灰+描边,模型只看圈内
+                val bmp = if (polygon.size >= 3) try {
+                    val out = android.graphics.Bitmap.createBitmap(
+                        crop.width(), crop.height(), android.graphics.Bitmap.Config.ARGB_8888)
+                    val cv = android.graphics.Canvas(out)
+                    cv.drawColor(0xFF2A2A2E.toInt())
+                    val path = android.graphics.Path()
+                    polygon.forEachIndexed { i, pt ->
+                        val x = pt.x - crop.left; val y = pt.y - crop.top
+                        if (i == 0) path.moveTo(x, y) else path.lineTo(x, y)
+                    }
+                    path.close()
+                    cv.save(); cv.clipPath(path)
+                    cv.drawBitmap(frame.bitmap, -crop.left.toFloat(), -crop.top.toFloat(), null)
+                    cv.restore()
+                    cv.drawPath(path, android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+                        style = android.graphics.Paint.Style.STROKE
+                        strokeWidth = 3f * context.resources.displayMetrics.density
+                        color = 0xFFFFD60A.toInt()
+                    })
+                    out
+                } catch (e: Exception) { frame.bitmap } else frame.bitmap
+                // 蒙版图已是裁好的,enqueueAnalysis不再按crop二次裁
+                enqueueAnalysis(frame, crop, bmp)
             }
             override fun cropTell(msg: String) { addMsg(msg) }
         })
