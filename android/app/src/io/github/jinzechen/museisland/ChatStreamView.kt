@@ -177,7 +177,9 @@ class ChatStreamView(ctx: Context) : FrameLayout(ctx) {
         val deduped = ArrayList<WebFile>()
         for (f in files) {
             val owner = seenFileStems[f.stem]
-            if (owner != null && owner != id) continue
+            // s225:去重只防同屏重复;owner条目已被清掉,同名文件重新上卡
+            if (owner != null && owner != id &&
+                entries.any { it.key == "cap:" + owner }) continue
             if (deduped.any { it.stem == f.stem }) continue
             seenFileStems[f.stem] = id; deduped.add(f)
         }
@@ -545,6 +547,7 @@ class ChatStreamView(ctx: Context) : FrameLayout(ctx) {
 
     fun clearAll() {
         entries.clear(); list.removeAllViews(); following = true; hideNewPill()
+        seenFileStems.clear() // s225:清屏连去重表一起清,不记仇
     }
 
     /**
@@ -557,6 +560,7 @@ class ChatStreamView(ctx: Context) : FrameLayout(ctx) {
         val gone = entries.filter { !it.key.matches(Regex("s\\d+")) }
         gone.forEach { list.removeView(it.root) }
         entries.removeAll(gone.toSet())
+        seenFileStems.clear() // s225:唤醒清屏后文件卡要能重新上
         following = true; hideNewPill()
     }
 

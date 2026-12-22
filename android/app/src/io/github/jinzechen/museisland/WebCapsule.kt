@@ -660,6 +660,10 @@ class WebCapsule private constructor(c: Context) {
     /** s205:共享到其他软件打开——同源 fetch 取字节落私有 shared/,
      *  经只读 provider 临时授权,ACTION_SEND 选择器;大文件退下载。 */
     fun shareFile(name: String, url: String) {
+        if (url.startsWith("card://")) { main.post {
+            android.widget.Toast.makeText(ctx,
+                "这张卡网页没给地址,暂时共享不了,到网页端点它能预览",
+                android.widget.Toast.LENGTH_LONG).show() }; return }
         main.post {
             val wv = web ?: run { android.widget.Toast.makeText(ctx,"网页还没起来,稍等再共享",android.widget.Toast.LENGTH_SHORT).show(); return@post }
             android.widget.Toast.makeText(ctx,"正在准备「" + name + "」…",android.widget.Toast.LENGTH_SHORT).show()
@@ -743,6 +747,10 @@ class WebCapsule private constructor(c: Context) {
     }
 
     fun downloadFile(name: String, url: String) {
+        if (url.startsWith("card://")) { main.post {
+            android.widget.Toast.makeText(ctx,
+                "这张卡网页没给地址,暂时下不了,到网页端点它能预览",
+                android.widget.Toast.LENGTH_LONG).show() }; return }
         main.post {
             val wv = web
             if (wv == null) {

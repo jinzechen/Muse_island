@@ -1181,7 +1181,9 @@ class AssistantSession(ctx: Context) : VoiceInteractionSession(ctx) {
         val capId = IslandState.lastCaptionId
         if (capId.isNotEmpty() && capId != baselineCaptionId) {
             panel?.chat?.upsertCaption(capId, IslandState.lastCaptionText)
-            // s192:所有消息的文件卡都上屏,不只最后一条字幕那条
+        }
+        // s225:文件卡脱离字幕baseline闸门全量对账,唤醒清屏后也能重上
+        run {
             for ((fid, fjson) in synchronized(IslandState.captionFilesById) {
                     LinkedHashMap(IslandState.captionFilesById) })
                 panel?.chat?.setCaptionFiles(fid, fjson,
