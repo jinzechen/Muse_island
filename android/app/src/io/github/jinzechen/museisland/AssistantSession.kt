@@ -47,7 +47,7 @@ class AssistantSession(ctx: Context) : VoiceInteractionSession(ctx) {
     private var panel: IslandPanel? = null
     private var dock: IslandCallDock? = null
     private var glow: IslandEdgeGlowView? = null
-    private var webBackdrop: View? = null
+    private var webBackdrop: WebBackdropView? = null
     private var webEnergy: WaveformView? = null
     private var selfShowing = false        // 本实例在不在场（companion 的 showing 分不清新旧实例）
     private var cropReturn = SurfaceState.PANEL   // 圈选退了回哪，状态机进圈选时记
@@ -82,6 +82,22 @@ class AssistantSession(ctx: Context) : VoiceInteractionSession(ctx) {
     }
 
     private fun dp(v: Int): Int = (v * context.resources.displayMetrics.density).toInt()
+
+    private var lastWebInsetPx = -1
+
+    /**
+     * 底两带几何：上沿公式与 WebCapsule.layoutCard 同源
+     * （max(岛高,80dp)+4dp），下沿=屏高-网页下内缩。改一处改两处。
+     * bottomInsetPx 传 -1 表示沿用上次 insets 的数。
+     */
+    private fun updateBackdropBand(heightPx: Int, bottomInsetPx: Int) {
+        if (bottomInsetPx >= 0) lastWebInsetPx = bottomInsetPx
+        val islandH = IslandGate.islandHeightPx
+        val top = maxOf(if (islandH > 0) islandH else dp(88), dp(80)) + dp(4)
+        val bottom = if (heightPx > 0 && lastWebInsetPx >= 0)
+            heightPx - lastWebInsetPx else Int.MAX_VALUE
+        webBackdrop?.setWebBand(top, bottom)
+    }
 
     /** 本地说明进唯一对话流。mine 的旧调用现在全走队列，这里只剩说明。 */
     private fun addMsg(text: String, mine: Boolean = false) {
@@ -193,12 +209,11 @@ class AssistantSession(ctx: Context) : VoiceInteractionSession(ctx) {
         val g = IslandEdgeGlowView(ctx); glow = g
         g.elevation = dp(40).toFloat()   // 光在最上，不吃触摸；圈选层后来加也压不过坞和它
         // 网页态的底和能量条:面板隐身时能量条跟着没了、网页和坞之间
-        // 露桌面(真机图)。深色底铺满,能量条独立一条坐在
-        // 坞上方,跟面板里那条共用 WaveformView 的历史和真电平,不是
-        // 假动画;网页下沿在 insets 里让出它的条带,不互相盖
-        val backdrop = View(ctx).apply {
-            setBackgroundColor(0xFF101014.toInt()); visibility = View.INVISIBLE
-        }
+        // 露桌面。底只画网页区外上下两带、中间透明(0.2.0:旧整屏
+        // 不透明底在会话窗里层级高于网页窗,把网页整块盖成黑屏),
+        // 能量条独立一条坐在坞上方,跟面板里那条共用 WaveformView
+        // 的历史和真电平,不是假动画;网页下沿在 insets 里让出条带
+        val backdrop = WebBackdropView(ctx).apply { visibility = View.INVISIBLE }
         webBackdrop = backdrop
         root.addView(backdrop, FrameLayout.LayoutParams(-1, -1))
         root.addView(p)
@@ -246,9 +261,10 @@ class AssistantSession(ctx: Context) : VoiceInteractionSession(ctx) {
                     dp(PanelMetrics.DOCK_BOTTOM_DP + PanelMetrics.DOCK_H_DP + 6)
             }
             // 网页卡内缩到坞上方，键盘起来跟着同一对 insets 走
-            WebCapsule.get(ctx).setWebBottomInset(
-                PanelMetrics.bottomBase(ctx, ime, nav) +
-                    dp(PanelMetrics.DOCK_BOTTOM_DP + PanelMetrics.DOCK_H_DP + 6 + PanelMetrics.WEB_ENERGY_H_DP + 6))
+            val webInset = PanelMetrics.bottomBase(ctx, ime, nav) +
+                dp(PanelMetrics.DOCK_BOTTOM_DP + PanelMetrics.DOCK_H_DP + 6 + PanelMetrics.WEB_ENERGY_H_DP + 6)
+            WebCapsule.get(ctx).setWebBottomInset(webInset)
+            updateBackdropBand(v.height, webInset)
             val ikey = "$ime/$nav/" + v.height
             if (ikey != lastInsetsKey) {
                 lastInsetsKey = ikey
@@ -427,12 +443,16 @@ class AssistantSession(ctx: Context) : VoiceInteractionSession(ctx) {
                         panel?.visibility = View.INVISIBLE
                         glow?.visibility = View.INVISIBLE
                         dock?.visibility = View.VISIBLE
+                        updateBackdropBand(outer?.height ?: 0, -1)
                         webBackdrop?.visibility = View.VISIBLE
                         webEnergy?.visibility = View.VISIBLE   // 通话中看网页,能量条亮着跟真电平走
                         IslandGate.setPagePresent(true, "网页态岛留常态:" + why)
                         IslandGate.setTempHidden(false, "网页态:" + why)
                         val wc = WebCapsule.get(context)
-                        wc.revealWeb()
+                        wc.revealWeb("进网页态:" + why) { r ->
+                            if (!r.ok) RunLog.w("网页", "网页态露出没成功(" + r.stage +
+                                "),提示层在,坞和能量条照常")
+                        }
                         RunLog.i("网页", "网页态：岛和坞之间整块是网页，通话没动 | 健康=" +
                             wc.pageHealthReason())
                         outer?.requestLayout(); true

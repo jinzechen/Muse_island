@@ -51,3 +51,15 @@ android-tools/
 迭代过，注释里的机型观察（全屏手势、会话窗内缩、后台查杀）多半不适用于你的机器，
 常量都收在 `Surface.kt`、`CaptureSendPolicy.kt` 这几处，手感不对改那里。
 没验过的清单在 [INTERFACE.md](INTERFACE.md) 最后一节，别把它们当已完成。
+
+## 桩测
+
+黑屏像素判据和底两带几何是纯函数，有一份离机桩测（14 项）：
+
+```sh
+kotlinc -classpath <android.jar> -include-runtime -d /tmp/fp-test.jar \
+  app/src/io/github/jinzechen/museisland/FrameProbePolicy.kt \
+  app/src/io/github/jinzechen/museisland/WebBackdropView.kt \
+  tests/FrameProbeTest.kt
+java -jar /tmp/fp-test.jar   # 期望 checks=14 failures=0
+```

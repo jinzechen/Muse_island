@@ -222,6 +222,10 @@ object AssistCapture {
     /** 不隐身的真全屏:岛和面板都在图里,就是用户眼睛看到的那张。 */
     fun takeFullShot(done: (Bitmap?) -> Unit) { takeShot { b, _ -> done(b) } }
 
+    /** 带系统码的整屏截图，黑屏像素探针用：code=3 是间隔太短可重试，
+     *  其余失败调用方明说没验成，不许装成功。 */
+    fun takeFullShotCoded(done: (Bitmap?, Int) -> Unit) { takeShot(done) }
+
     private fun takeShot(done: (Bitmap?, Int) -> Unit) {
         val main = android.os.Handler(android.os.Looper.getMainLooper())
         val svc = IslandAccessibilityService.instance

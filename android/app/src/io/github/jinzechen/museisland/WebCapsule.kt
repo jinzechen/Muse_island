@@ -786,6 +786,7 @@ class WebCapsule private constructor(c: Context) {
     // B 套通话坞常驻底部（14+78+8dp，键盘起来跟着走）。Session 在 insets
     // 监听里把这个数喂进来，网页卡内缩到坞上方，不然坞正好压官网输入框。
     @Volatile private var webBottomInsetPx = 0
+    @Volatile private var lastFrameAt = 0L
     @Volatile private var cardW = 0
     @Volatile private var cardH = 0
 
@@ -933,7 +934,8 @@ class WebCapsule private constructor(c: Context) {
             try { wv.onResume(); wv.resumeTimers(); wv.requestFocus() } catch (ignored: Exception) {}
             borrowed = true
             try { wv.evaluateJavascript("window.__miCardVis=1", null) } catch (ignored: Exception) {}
-            SendQueue.onWebRevealed()   // 露出先滚到真底部,别让人自己找
+            // 滚底等像素确认出帧后再滚(revealWeb 的 finish 里调
+            // onWebRevealed):页面没渲回来时滚的是骨架的几何
             probeCallWindow()
             Log.i(TAG, "webview shown as session card bottomInset=" + webBottomInsetPx); true
         } catch (e: Exception) { Log.w(TAG, "show card failed", e); false }
@@ -945,6 +947,7 @@ class WebCapsule private constructor(c: Context) {
     }
 
     private fun hideCardToOffscreen() {
+        hideHint()
         if (!borrowed) return
         val wv = web ?: return
         try {
@@ -1121,13 +1124,350 @@ class WebCapsule private constructor(c: Context) {
         wakeWhy = why
     }
 
-    /** 降级开关:一键露出官网网页卡,通话不断(同一个 WebView,不重载)。 */
-    fun revealWeb() {
+    data class RevealResult(val ok: Boolean, val stage: String,
+                            val ms: Long, val detail: String)
+    private var frameReqId = 0L
+    private var hintView: android.view.View? = null
+
+    /**
+     * 露出带回执（0.2.0 黑屏修复）。旧版 main.post 异步挪窗、成没成只进
+     * 一行 logcat，状态机早就记了成功；整块纯黑时，代码账本上这次
+     * 露出是成功的。现在 postVisualStateCallback 带 800ms 超时判出帧，
+     * 没出帧走阶梯，修不好盖原生提示层明说。通话中绝不重载、不用
+     * onPause（音频风险离机量不了），没通话时二级才用 DuckDuckGo 式
+     * onPause/onResume 逼帧一次。
+     */
+    fun revealWeb(why: String = "手动露出", done: (RevealResult) -> Unit = {}) {
         main.post {
             cardWanted = true
-            val ok = showCardNow()
-            Log.i(TAG, "webview revealed manually ok=" + ok + " health=" + healthReason)
+            val t0 = System.currentTimeMillis()
+            val wv = web
+            if (wv == null) {
+                val r = RevealResult(false, "没 WebView", 0, healthReason)
+                RunLog.w("网页", "露出失败 | " + r); showHint(why); done(r); return@post
+            }
+            if (!showCardNow() && !borrowed) {
+                // 冷启动加窗失败过的话每次露出都死在这儿:先重试加窗
+                if (!wv.isAttachedToWindow) {
+                    try {
+                        (ctx.getSystemService(Context.WINDOW_SERVICE) as WindowManager)
+                            .addView(wv, wv.layoutParams)
+                        RunLog.i("网页", "网页窗当初没加上,我重新加了一次")
+                    } catch (e: Exception) { RunLog.w("网页", "重新加窗没成：" + e.message) }
+                }
+                if (!showCardNow() && !borrowed) {
+                    val r = RevealResult(false, "加窗失败", System.currentTimeMillis() - t0, healthReason)
+                    RunLog.w("网页", "露出失败 | " + r); showHint(why); done(r); return@post
+                }
+            }
+            fun finish(ok: Boolean, stage: String, detail: String) {
+                val r = RevealResult(ok, stage, System.currentTimeMillis() - t0, detail)
+                if (ok) {
+                    lastFrameAt = System.currentTimeMillis()
+                    hideHint()
+                    RunLog.i("网页", "网页露出出帧确认 | 阶段=" + stage + " 用了=" + r.ms +
+                        "ms " + detail + " 通话=" + IslandState.inCallNow)
+                    SendQueue.onWebRevealed()
+                } else {
+                    RunLog.w("网页", "网页露出没出帧 | 死在=" + stage + " 用了=" + r.ms +
+                        "ms " + detail + " 通话=" + IslandState.inCallNow +
+                        "（提示层盖上了，不装死机）")
+                    showHint(why)
+                }
+                done(r)
+            }
+            // 像素探针:无障碍截图拍合成器实像素,裁网页卡内缩2%缩放64x96
+            // 算非背景占比/方差。回调只证明提交过一帧,黑帧也触发——
+            // 真机五次回调全到整块还是黑,成功必须过像素。
+            fun pixelProbe(stage: String, dom: String, next: () -> Unit, retry: Boolean = true) {
+                val p0 = System.currentTimeMillis()
+                AssistCapture.takeFullShotCoded { bmp, code ->
+                    if (bmp == null) {
+                        if (code == 3 && retry) {
+                            main.postDelayed({ pixelProbe(stage, dom, next, false) }, 650)
+                        } else {
+                            // 探针失败明说没验成,不装成功也不误判黑进阶梯
+                            finish(true, stage, dom + " 像素没验成(code=" + code + ")")
+                        }
+                        return@takeFullShotCoded
+                    }
+                    try {
+                        val lp = wv.layoutParams as? WindowManager.LayoutParams
+                        val x0 = (lp?.x ?: 0); val y0 = (lp?.y ?: 0)
+                        val cw = if (cardW > 0) cardW else bmp.width
+                        val ch = if (cardH > 0) cardH else bmp.height
+                        val ix = (cw * 0.02).toInt(); val iy = (ch * 0.02).toInt()
+                        val rx = (x0 + ix).coerceIn(0, bmp.width - 1)
+                        val ry = (y0 + iy).coerceIn(0, bmp.height - 1)
+                        val rw = (cw - 2 * ix).coerceIn(1, bmp.width - rx)
+                        val rh = (ch - 2 * iy).coerceIn(1, bmp.height - ry)
+                        val crop = Bitmap.createBitmap(bmp, rx, ry, rw, rh)
+                        val small = Bitmap.createScaledBitmap(crop, 64, 96, true)
+                        val px = IntArray(64 * 96)
+                        small.getPixels(px, 0, 64, 0, 0, 64, 96)
+                        if (small !== crop) small.recycle()
+                        crop.recycle()
+                        val st = FrameProbePolicy.analyze(px)
+                        val detail = dom + " " + st.describe() +
+                            " 探针耗时=" + (System.currentTimeMillis() - p0) + "ms"
+                        if (st.black) {
+                            RunLog.w("网页", "像素判黑 阶段=" + stage + " " + detail)
+                            next()
+                        } else finish(true, stage, detail)
+                    } catch (e: Exception) {
+                        finish(true, stage, dom + " 像素没验成(" + e.message + ")")
+                    } finally { try { bmp.recycle() } catch (ignored: Exception) {} }
+                }
+            }
+            fun awaitFrame(stage: String, next: () -> Unit) {
+                var settled = false
+                val id = ++frameReqId
+                fun probeDom(timedOut: Boolean) {
+                    wv.evaluateJavascript(
+                        "(function(){return document.visibilityState+' msgs='+" +
+                        "document.querySelectorAll('[data-message-id]').length+" +
+                        "' els='+document.querySelectorAll('*').length;})()") { v ->
+                        val d = jsString(v).trim('"') + if (timedOut) " 回调超时" else ""
+                        val els = Regex("els=(\\d+)").find(d)?.groupValues?.get(1)?.toIntOrNull() ?: 0
+                        if (els in 1..300 && !IslandState.inCallNow)
+                            finish(false, "出帧了但 DOM 是骨架", d)
+                        else pixelProbe(stage, d, next)
+                    }
+                }
+                main.postDelayed({ if (!settled) { settled = true; probeDom(true) } }, 800)
+                try {
+                    wv.postVisualStateCallback(id, object : WebView.VisualStateCallback() {
+                        override fun onComplete(req: Long) {
+                            if (settled) return
+                            settled = true
+                            probeDom(false)
+                        }
+                    })
+                } catch (e: Exception) { if (!settled) { settled = true; probeDom(true) } }
+            }
+            // 真边沿:窗高-1px跨一帧再恢复,给Chromium尺寸对账信号。
+            // 同帧连发会被合并成一次relayout等于没发(旧alpha阶梯的病)。
+            fun heightEdge(then: () -> Unit) {
+                try {
+                    val wm = ctx.getSystemService(Context.WINDOW_SERVICE) as WindowManager
+                    val lp = wv.layoutParams as? WindowManager.LayoutParams
+                    if (lp == null || cardH <= 0) { then(); return }
+                    lp.height = cardH - 1; wm.updateViewLayout(wv, lp)
+                    wv.postOnAnimation {
+                        try {
+                            lp.height = cardH; wm.updateViewLayout(wv, lp)
+                            wv.onResume(); wv.resumeTimers(); wv.requestLayout()
+                            wv.postInvalidateOnAnimation()
+                        } catch (ignored: Exception) {}
+                        then()
+                    }
+                } catch (e: Exception) { RunLog.w("网页", "高度边沿出错：" + e.message); then() }
+            }
+            // 恢复阶梯（0.2.0）：每级后 awaitFrame+像素复验，
+            // 黑了下一级。wiggle 有 DDG 方法体背书；可见性/尺寸/GONE
+            // 自研垫后；摘窗只给非通话（无榜样、通话中禁用）；layer
+            // 切换无 WebView 榜样，不做。通话中不重载、不用 onPause。
+            fun stageWiggle(then: () -> Unit) {
+                // DDG wiggle 形状：延迟 100ms、shown 复查、滚动抖 1px
+                main.postDelayed({
+                    try {
+                        if (wv.isShown) { wv.scrollBy(0, 1); wv.scrollBy(0, -1) }
+                        wv.onResume(); wv.resumeTimers(); wv.invalidate()
+                    } catch (ignored: Exception) {}
+                    then()
+                }, 100)
+            }
+            fun stageVisibility(then: () -> Unit) {
+                try {
+                    wv.visibility = View.INVISIBLE
+                    wv.postOnAnimation {
+                        wv.visibility = View.VISIBLE
+                        if (!IslandState.inCallNow && !callActive()) {
+                            try { wv.onPause(); wv.onResume() } catch (ignored: Exception) {}
+                            RunLog.i("网页", "黑屏阶梯:没通话,用了一次 onPause/onResume 逼帧")
+                        }
+                        heightEdge(then)
+                    }
+                } catch (e: Exception) {
+                    RunLog.w("网页", "阶梯可见性翻转出错：" + e.message); then()
+                }
+            }
+            fun stageBigResize(then: () -> Unit) {
+                try {
+                    val wm = ctx.getSystemService(Context.WINDOW_SERVICE) as WindowManager
+                    val lp = wv.layoutParams as? WindowManager.LayoutParams
+                    if (lp == null || cardH <= 0) { then(); return }
+                    lp.height = cardH * 2 / 3; wm.updateViewLayout(wv, lp)
+                    main.postDelayed({
+                        try {
+                            lp.height = cardH; wm.updateViewLayout(wv, lp)
+                            wv.onResume(); wv.resumeTimers(); wv.requestLayout()
+                            wv.postInvalidateOnAnimation()
+                        } catch (ignored: Exception) {}
+                        then()
+                    }, 150)
+                } catch (e: Exception) {
+                    RunLog.w("网页", "阶梯大尺寸边沿出错：" + e.message); then()
+                }
+            }
+            fun stageGone(then: () -> Unit) {
+                try {
+                    wv.visibility = View.GONE
+                    // GONE 时 postOnAnimation 不保证跑，用定时跨帧
+                    main.postDelayed({
+                        wv.visibility = View.VISIBLE
+                        try { wv.onResume(); wv.resumeTimers() } catch (ignored: Exception) {}
+                        heightEdge(then)
+                    }, 150)
+                } catch (e: Exception) {
+                    RunLog.w("网页", "阶梯 GONE 翻转出错：" + e.message)
+                    try { wv.visibility = View.VISIBLE } catch (ignored: Exception) {}
+                    then()
+                }
+            }
+            fun stageReattach(then: () -> Unit) {
+                // 摘窗重加：surface/ViewRootImpl 真重建。只非通话走到这。
+                try {
+                    val wm = ctx.getSystemService(Context.WINDOW_SERVICE) as WindowManager
+                    val lp = wv.layoutParams as? WindowManager.LayoutParams
+                    if (lp == null) { then(); return }
+                    wm.removeView(wv)
+                    RunLog.i("网页", "黑屏阶梯:摘窗了,150ms 后重加(非通话)")
+                    main.postDelayed({
+                        var ok = false
+                        for (attempt in 1..2) {
+                            try { wm.addView(wv, lp); ok = true; break }
+                            catch (e: Exception) {
+                                RunLog.w("网页", "摘窗重加第" + attempt + "次失败：" + e.message)
+                            }
+                        }
+                        if (!ok) {
+                            finish(false, "摘窗重加失败", "网页窗没加回来,提示层盖上")
+                            return@postDelayed
+                        }
+                        wv.visibility = View.VISIBLE
+                        try {
+                            wv.onResume(); wv.resumeTimers(); wv.requestFocus()
+                            wv.requestLayout(); wv.postInvalidateOnAnimation()
+                        } catch (ignored: Exception) {}
+                        then()
+                    }, 150)
+                } catch (e: Exception) {
+                    RunLog.w("网页", "阶梯摘窗出错：" + e.message); then()
+                }
+            }
+            val stages: List<Pair<String, (() -> Unit) -> Unit>> = listOf(
+                "一级 wiggle 后出帧" to ::stageWiggle,
+                "二级可见性翻转后出帧" to ::stageVisibility,
+                "三级大尺寸边沿后出帧" to ::stageBigResize,
+                "四级 GONE 翻转后出帧" to ::stageGone,
+                "五级摘窗重加后出帧" to ::stageReattach
+            )
+            fun runStage(idx: Int) {
+                if (idx >= stages.size) {
+                    finish(false, "窗上屏没出帧",
+                        "阶梯走完" + if (IslandState.inCallNow)
+                            "(通话中没用 onPause、没摘窗、没重载)" else "")
+                    return
+                }
+                val (name, action) = stages[idx]
+                if (idx == stages.lastIndex && (IslandState.inCallNow || callActive())) {
+                    RunLog.i("网页", "黑屏阶梯:通话中跳过摘窗重加,直接盖提示层")
+                    runStage(idx + 1); return
+                }
+                RunLog.i("网页", "黑屏阶梯进 " + name + " 通话=" + IslandState.inCallNow)
+                action { awaitFrame(name) { runStage(idx + 1) } }
+            }
+            try { wv.onResume(); wv.resumeTimers(); wv.requestLayout()
+                wv.postInvalidateOnAnimation() } catch (ignored: Exception) {}
+            // 预防性边沿:露出原本对Chromium静默(屏外已VISIBLE去重、
+            // 尺寸不变、没attach),先制造尺寸边沿再验帧
+            heightEdge {
+                awaitFrame("直接出帧") { runStage(0) }
+            }
         }
+    }
+
+    /**
+     * 黑屏原生提示层。最难受的不是黑,是黑得像死机。数字按苹果
+     * 设计:正文 17sp、说明 15sp 次级灰(深底约 7:1)、重试钮 44dp。
+     * 悬浮窗压在网页上,放会话里会被黑窗盖住。
+     */
+    private fun showHint(why: String) {
+        // 早退不许静默(旧版提示层被底盖住截图看不见,日志里也查不到它到底加没加)
+        val stale = hintView
+        if (stale != null && stale.isAttachedToWindow) {
+            RunLog.i("网页", "提示层已经在场,不重复盖 why=" + why); return
+        }
+        if (stale != null) {
+            RunLog.w("网页", "提示层引用还在但窗没了,撤掉重盖 why=" + why)
+            hintView = null
+            try { (ctx.getSystemService(Context.WINDOW_SERVICE) as WindowManager)
+                .removeView(stale) } catch (ignored: Exception) {}
+        }
+        if (!borrowed) {
+            RunLog.w("网页", "提示层没盖:网页不在场 borrowed=false why=" + why); return
+        }
+        val d = ctx.resources.displayMetrics.density
+        fun dp(v: Int) = (v * d).toInt()
+        val inCall = IslandState.inCallNow
+        val box = android.widget.LinearLayout(ctx).apply {
+            orientation = android.widget.LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+            // 底色与网页底拉开一档,截图里分得清是提示层不是黑帧
+            setBackgroundColor(0xFF1C1C22.toInt())
+            setPadding(dp(32), dp(32), dp(32), dp(32))
+        }
+        box.addView(android.widget.TextView(ctx).apply {
+            text = "官网页面没渲出来"; textSize = 17f
+            setTextColor(0xFFFFFFFF.toInt()); gravity = Gravity.CENTER
+        })
+        box.addView(android.widget.TextView(ctx).apply {
+            text = if (inCall) "通话还连着，我没重载它。点重试，或者先回长按页说话。"
+                else "我试了几级恢复还是黑的。点重试，或者先回长按页。"
+            textSize = 15f; setTextColor(0xB3EBEBF5.toInt()); gravity = Gravity.CENTER
+            setPadding(0, dp(8), 0, dp(16))
+        })
+        box.addView(android.widget.TextView(ctx).apply {
+            text = "重试"; textSize = 17f; gravity = Gravity.CENTER
+            setTextColor(0xFF101014.toInt())
+            contentDescription = "重试露出官网页面"
+            background = android.graphics.drawable.GradientDrawable().apply {
+                setColor(IslandColors.YELLOW); cornerRadius = dp(22).toFloat()
+            }
+            setPadding(dp(20), 0, dp(20), 0)
+            isClickable = true
+            setOnClickListener { hideHint(); revealWeb("你点了黑屏重试") {} }
+        }, android.widget.LinearLayout.LayoutParams(
+            android.widget.LinearLayout.LayoutParams.WRAP_CONTENT, dp(44)))
+        val lp = WindowManager.LayoutParams(
+            if (cardW > 0) cardW else WindowManager.LayoutParams.MATCH_PARENT,
+            if (cardH > 0) cardH else WindowManager.LayoutParams.MATCH_PARENT,
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+            WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+            PixelFormat.TRANSLUCENT)
+        lp.gravity = Gravity.TOP or Gravity.START
+        lp.alpha = 1f
+        (web?.layoutParams as? WindowManager.LayoutParams)?.let { lp.x = it.x; lp.y = it.y }
+        try {
+            (ctx.getSystemService(Context.WINDOW_SERVICE) as WindowManager).addView(box, lp)
+            hintView = box
+            // 同类型后加者在上:提示层在网页窗之上、会话窗之下,靠会话
+            // 窗底中间透明露出。日志记实数,下次截图对不上能查
+            box.post {
+                RunLog.i("网页", "提示层盖上了 why=" + why + " 几何=" + lp.x + "," + lp.y +
+                    " " + lp.width + "x" + lp.height + " alpha=" + lp.alpha +
+                    " attached=" + box.isAttachedToWindow +
+                    " shown=" + box.isShown)
+            }
+        } catch (e: Exception) { RunLog.w("网页", "提示层没盖上：" + e.message) }
+    }
+
+    private fun hideHint() {
+        val v = hintView ?: return
+        hintView = null
+        try { (ctx.getSystemService(Context.WINDOW_SERVICE) as WindowManager).removeView(v) }
+        catch (ignored: Exception) {}
     }
 
     fun webRevealed(): Boolean = borrowed

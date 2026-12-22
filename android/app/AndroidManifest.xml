@@ -4,8 +4,8 @@
      没有进开源版,所以这里也没有签名级权限和 xposed 元数据。 -->
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="io.github.jinzechen.museisland"
-    android:versionCode="1"
-    android:versionName="0.1.0">
+    android:versionCode="2"
+    android:versionName="0.2.0">
     <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="34"/>
     <!-- 麦克风:语音通话要用;持续录音是默认关的可选项,打开才用同一权限 -->
     <uses-permission android:name="android.permission.RECORD_AUDIO"/>
@@ -89,7 +89,12 @@
         <provider android:name=".LogFileProvider"
             android:authorities="io.github.jinzechen.museisland.logs"
             android:exported="false" android:grantUriPermissions="true"/>
+        <!-- 文件选择跳板(0.2.0):独立空任务,不带起 App 本体任务——
+             旧版默认 affinity+NEW_TASK,点加号选文件会闪现 App 主页。
+             singleTop 防连点叠跳板;不用 noHistory(选完回调要靠它活着) -->
         <activity android:name=".FilePickerActivity" android:exported="false"
+            android:launchMode="singleTop" android:taskAffinity=""
+            android:excludeFromRecents="true"
             android:theme="@android:style/Theme.Translucent.NoTitleBar"/>
         <activity android:name=".TalkActivity" android:exported="false"
             android:launchMode="singleTop"
