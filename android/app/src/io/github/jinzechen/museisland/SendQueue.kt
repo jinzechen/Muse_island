@@ -617,6 +617,7 @@ object SendQueue {
             val attach = if (e.imageName.isEmpty()) "null" else JSONObject()
                 .put("id", e.id).put("name", e.attachName).put("bytes", e.attachBytes)
                 .put("mime", e.attachMime)
+                .put("orig", e.origName)
                 .put("isImage", FilePolicy.isImage(e.attachMime)).toString()
             attach to JSONArray(attachJournal).toString()
         }
@@ -829,7 +830,7 @@ object SendQueue {
         if (kind == "text") {
             val imgWaiting = synchronized(lock) {
                 entries.firstOrNull { it.id == id }?.let {
-                    it.imgState == ImgState.WAITING && FilePolicy.isImage(it.attachMime)
+                    it.imgState == ImgState.WAITING
                 } ?: false
             }
             scrollToTail(id, if (imgWaiting) "ack-keep-wake" else if (kickAfter) "ack" else "ack-late")
@@ -968,7 +969,8 @@ object SendQueue {
                         e.ackMsgHash = o.optString("msgHash")
                         if (e.deliveredAt == 0L) e.deliveredAt = System.currentTimeMillis()
                         if (e.imageName.isNotEmpty())
-                            e.imgState = if (img.optInt("n") > 0 && img.optInt("nw") > 0)
+                            e.imgState = if ((img.optInt("n") > 0 && img.optInt("nw") > 0) ||
+                                    o.optBoolean("attachInMsg"))
                                 ImgState.CONFIRMED else ImgState.MISSING
                         if (inFlight == id) { inFlight = null; inFlightClicked = false }
                         persistLocked()
@@ -995,7 +997,9 @@ object SendQueue {
                 if (e.clickedAt > 0 && (e.state == State.SENDING || e.state == State.UNKNOWN)) {
                     arr.put(JSONObject().put("id", e.id).put("baseline", e.baseline)
                         .put("hasImg", e.imageName.isNotEmpty() && FilePolicy.isImage(e.attachMime))
-                        .put("attachName", e.attachName).put("clickedAt", e.clickedAt))
+                        .put("hasAttach", e.imageName.isNotEmpty())
+                        .put("attachName", e.attachName).put("origName", e.origName)
+                        .put("clickedAt", e.clickedAt))
                 }
             }
         }

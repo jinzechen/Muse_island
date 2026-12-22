@@ -49,6 +49,8 @@ class AssistantSession(ctx: Context) : VoiceInteractionSession(ctx) {
     private var glow: IslandEdgeGlowView? = null
     private var webBackdrop: WebBackdropView? = null
     private var webEnergy: WaveformView? = null
+    private var webEdgeLeft: WebEdgeStripView? = null
+    private var webEdgeRight: WebEdgeStripView? = null
     private var selfShowing = false        // 本实例在不在场（companion 的 showing 分不清新旧实例）
     private var cropReturn = SurfaceState.PANEL   // 圈选退了回哪，状态机进圈选时记
     private var cropExitBySurface = false  // 状态机正在拆圈选，控制器恢复回调别再触发一次转移
@@ -216,6 +218,20 @@ class AssistantSession(ctx: Context) : VoiceInteractionSession(ctx) {
         val backdrop = WebBackdropView(ctx).apply { visibility = View.INVISIBLE }
         webBackdrop = backdrop
         root.addView(backdrop, FrameLayout.LayoutParams(-1, -1))
+        val stripW = dp(32)
+        val onEdgeClaim = {
+            if (Surface.current == SurfaceState.WEB)
+                Surface.go(SurfaceState.PANEL, "原生边缘带朝里滑")
+        }
+        val el = WebEdgeStripView(ctx, EdgeGestures.Swipe.LEFT_IN, onEdgeClaim)
+            .apply { visibility = View.INVISIBLE }
+        val er = WebEdgeStripView(ctx, EdgeGestures.Swipe.RIGHT_IN, onEdgeClaim)
+            .apply { visibility = View.INVISIBLE }
+        webEdgeLeft = el; webEdgeRight = er
+        root.addView(el, FrameLayout.LayoutParams(stripW, -1).apply {
+            gravity = android.view.Gravity.START; leftMargin = dp(24) })
+        root.addView(er, FrameLayout.LayoutParams(stripW, -1).apply {
+            gravity = android.view.Gravity.END; rightMargin = dp(24) })
         root.addView(p)
         root.addView(d)
         val we = WaveformView(ctx).apply {
@@ -293,6 +309,8 @@ class AssistantSession(ctx: Context) : VoiceInteractionSession(ctx) {
             } else if (Surface.current == SurfaceState.WEB) {
                 // 网页态会话只剩坞吃触摸，岛和坞之间整块都归网页
                 dock?.let { region.set(it.boundsInParent()) }
+                webEdgeLeft?.let { region.union(android.graphics.Rect(it.left, it.top, it.right, it.bottom)) }
+                webEdgeRight?.let { region.union(android.graphics.Rect(it.left, it.top, it.right, it.bottom)) }
             } else if (Surface.current != SurfaceState.PANEL) {
                 // 岛/日志/选择器：会话已经让开，触摸区空着
             } else {
@@ -431,6 +449,8 @@ class AssistantSession(ctx: Context) : VoiceInteractionSession(ctx) {
                         glow?.visibility = View.VISIBLE
                         webBackdrop?.visibility = View.INVISIBLE
                         webEnergy?.visibility = View.INVISIBLE
+                        webEdgeLeft?.visibility = View.INVISIBLE
+                        webEdgeRight?.visibility = View.INVISIBLE
                         IslandGate.setPagePresent(true, "长按页在场:" + why)
                         IslandGate.setTempHidden(false, "长按页在场:" + why)
                         outer?.requestLayout(); true
@@ -445,7 +465,9 @@ class AssistantSession(ctx: Context) : VoiceInteractionSession(ctx) {
                         dock?.visibility = View.VISIBLE
                         updateBackdropBand(outer?.height ?: 0, -1)
                         webBackdrop?.visibility = View.VISIBLE
-                        webEnergy?.visibility = View.VISIBLE   // 通话中看网页,能量条亮着跟真电平走
+                        webEnergy?.visibility = View.VISIBLE
+                        webEdgeLeft?.visibility = View.VISIBLE
+                        webEdgeRight?.visibility = View.VISIBLE   // 通话中看网页,能量条亮着跟真电平走
                         IslandGate.setPagePresent(true, "网页态岛留常态:" + why)
                         IslandGate.setTempHidden(false, "网页态:" + why)
                         val wc = WebCapsule.get(context)
@@ -715,6 +737,8 @@ class AssistantSession(ctx: Context) : VoiceInteractionSession(ctx) {
                 dock?.visibility = View.INVISIBLE
                 webBackdrop?.visibility = View.INVISIBLE
                 webEnergy?.visibility = View.INVISIBLE
+                webEdgeLeft?.visibility = View.INVISIBLE
+                webEdgeRight?.visibility = View.INVISIBLE
                 hideKeyboard()
             }
             override fun restorePageChromeAfterCrop() {

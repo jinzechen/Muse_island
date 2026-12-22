@@ -235,6 +235,18 @@ function __ackArm(){
 }
 window.__miPendingArm=__ackArm;
 function __ackReport(id,o){try{window.IslandBridge.sendAck(id,JSON.stringify(o));}catch(e){}}
+function __ackAttachInMsg(el,p){
+ var t=el.textContent||'';
+ if(p.attachName&&t.indexOf(p.attachName)>=0)return true;
+ if(p.origName&&t.indexOf(p.origName)>=0)return true;
+ var els=el.querySelectorAll('a[href],button,[data-testid*="attachment" i],[class*="attachment" i],[data-testid*="file" i]');
+ for(var i=0;i<els.length;i++){
+  var lab=(els[i].getAttribute('aria-label')||'')+' '+(els[i].textContent||'');
+  if(p.attachName&&lab.indexOf(p.attachName)>=0)return true;
+  if(p.origName&&lab.indexOf(p.origName)>=0)return true;
+ }
+ return false;
+}
 function __ackStruct(el){
  // 第一次认领时把消息的子结构记一轮(标签名和计数,不记内容),
  // 附件挂在哪一层确认了再把选择器写死
@@ -259,7 +271,7 @@ window.__miAckCheck=function(els){try{
    var el=null;
    for(var i=0;i<els.length;i++)if(els[i].getAttribute('data-message-id')===p.ackedMsg){el=els[i];break;}
    if(el){var im=window.__miMsgImg(el);
-    if(im.n>0&&im.nw>0){__ackReport(id,{kind:'img',img:im,waitedMs:now-p.clickedAt});
+    if((im.n>0&&im.nw>0)||__ackAttachInMsg(el,p)){__ackReport(id,{kind:'img',img:im,waitedMs:now-p.clickedAt});
      delete window.__miPending[id];return;}}
    if(now-p.ackedAt>30000){__ackReport(id,{kind:'img-missing',img:el?window.__miMsgImg(el):{n:0,nw:0,kinds:''}});
     delete window.__miPending[id];}
@@ -273,11 +285,11 @@ window.__miAckCheck=function(els){try{
    if(!tail.test(text))continue;
    var img=window.__miMsgImg(el);
    var o={kind:'text',msgHash:window.__miHash(mid),len:text.length,
-    attachInMsg:!!(p.attachName&&(el.textContent||'').indexOf(p.attachName)>=0),
+    attachInMsg:__ackAttachInMsg(el,p),
     hash:window.__miHash(text),img:img,waitedMs:p.clickedAt?now-p.clickedAt:-1,
     struct:p.structDone?'':__ackStruct(el)};
    __ackReport(id,o);
-   if(p.hasImg&&!(img.n>0&&img.nw>0)){p.ackedMsg=mid;p.ackedAt=now;p.structDone=1;}
+   if((p.hasImg||p.hasAttach)&&!(img.n>0&&img.nw>0)&&!o.attachInMsg){p.ackedMsg=mid;p.ackedAt=now;p.structDone=1;}
    else delete window.__miPending[id];
    return;
   }
@@ -298,8 +310,8 @@ try{
  arr.forEach(function(p){
   if(window.__miPending[p.id])return;
   var base={};(p.baseline||[]).forEach(function(x){base[x]=1;});
-  window.__miPending[p.id]={baseline:base,hasImg:!!p.hasImg,clickedAt:p.clickedAt||0,
-   attachName:p.attachName||''};
+  window.__miPending[p.id]={baseline:base,hasImg:!!p.hasImg,hasAttach:!!(p.hasAttach||p.hasImg),
+   clickedAt:p.clickedAt||0,attachName:p.attachName||'',origName:p.origName||''};
  });
  if(window.__miPendingArm)window.__miPendingArm();
  if(window.__miAckCheck)window.__miAckCheck(null);
@@ -737,32 +749,60 @@ function findSendButton(c){
     var fresh=b.filter(function(x){return blobs0.indexOf(x)<0;});
     if(fresh.length){seenBlobs(fresh);return 'blob-preview';}
     if(window.__miRemoveBtns(composer).length>btns0)return 'remove-btn';
-    var t='';try{t=areaOf(composer).innerText||'';}catch(e){}
-    if(ATTACH.name&&t.indexOf(ATTACH.name)>=0)return 'name-chip';
+    var names=[ATTACH.name,ATTACH.orig||''];
+    var bodyText='';try{bodyText=document.body.innerText||'';}catch(e){}
+    for(var ni=0;ni<names.length;ni++)
+     if(names[ni]&&bodyText.indexOf(names[ni])>=0)return 'name-chip';
+    var labelled=document.querySelectorAll('[aria-label]');
+    for(var li=0;li<labelled.length;li++){
+     var lab=labelled[li].getAttribute('aria-label')||'';
+     for(var nj=0;nj<names.length;nj++)
+      if(names[nj]&&lab.indexOf(names[nj])>=0)return 'name-chip-aria';
+    }
     if(attachMarks(composer)>marks0)return 'attachment-el';
     return '';
    }
+   function clearInputs(){
+    var ins=document.querySelectorAll('input[type="file"]');
+    for(var i=0;i<ins.length;i++){try{ins[i].value='';}catch(e){}}
+   }
+   // 真上传闸门:附件片没在对话框里长出来就不许点发送。旧版
+   // file-input-only 继续发,文字到了文件没到,是假上传。依次试
+   // 文件框、附件钮后文件框、粘贴、拖放;全没预览如实失败回队列。
    var inp2=fileInput();
-   if(inp2&&giveFileInput(inp2,file))imgHow='file-input';
+   if(inp2&&giveFileInput(inp2,file)){
+    imgReady=await waitFor(function(){return previewUp()||null;},6000,200)||'';
+    if(imgReady)imgHow='file-input';else{log('preview=none-after-file-input');clearInputs();}
+   }
    if(!imgHow){
     var att=clickAttach();
     if(att){log('attach-clicked="'+att+'"');
      var inp3=await waitFor(function(){return fileInput();},1500,150);
-     if(inp3&&giveFileInput(inp3,file))imgHow='file-input-after-attach';}
+     if(inp3&&giveFileInput(inp3,file)){
+      imgReady=await waitFor(function(){return previewUp()||null;},6000,200)||'';
+      if(imgReady)imgHow='file-input-after-attach';
+      else{log('preview=none-after-attach-btn');clearInputs();}
+     }}
    }
-   if(imgHow){
-    imgReady=await waitFor(function(){return previewUp()||null;},6000,200)||'';
-    if(!imgReady){
-     // 文件框收了但没认出来:的长相我们还没在真机见过,不因为
-     // 认不出就把消息卡死,继续发,图到没到由回执那段如实报
-     imgReady='file-input-only';log('preview=unknown');
-    }
-   }else{
+   if(!imgHow){
     composer.focus();
     dispatchPaste(composer,file,'');
     imgReady=await waitFor(function(){return previewUp()||null;},4000,200)||'';
-    if(imgReady)imgHow='paste';
-    else{done('failed',HASIMG?'img-not-attached':'file-not-attached',{bytes:file.size,mime:ATTACH.mime});return;}  // 粘贴没就是没进去,不假装
+    if(imgReady)imgHow='paste';else log('preview=none-after-paste');
+   }
+   if(!imgHow){
+    try{
+     var dt2=new DataTransfer();dt2.items.add(file);
+     ['dragenter','dragover','drop'].forEach(function(t){
+      composer.dispatchEvent(new DragEvent(t,{bubbles:true,cancelable:true,dataTransfer:dt2}));
+     });
+    }catch(e){}
+    imgReady=await waitFor(function(){return previewUp()||null;},4000,200)||'';
+    if(imgReady)imgHow='drop';else log('preview=none-after-drop');
+   }
+   if(!imgHow){
+    done('failed',HASIMG?'img-not-attached':'file-not-attached',
+     {bytes:file.size,mime:ATTACH.mime});return;
    }
    log('img='+imgHow+' ready='+imgReady+' bytes='+file.size);
    composer=window.__miFindComposer()||composer;
@@ -787,7 +827,7 @@ function findSendButton(c){
   var send=await waitFor(function(){
    var s=findSendButton(composer);
    return (s&&!s.e.disabled&&s.e.getAttribute('aria-disabled')!=='true')?s:null;
-  },2500,150);
+  },HASFILE?20000:2500,150);
   if(!send){
    var anyBtn=findSendButton(composer);
    done('failed',anyBtn?'send-button-disabled':'send-button-not-found',
@@ -816,8 +856,8 @@ function findSendButton(c){
   log('journal baseline='+baseline.length);
   window.__miPending=window.__miPending||{};
   var base={};baseline.forEach(function(x){base[x]=1;});
-  window.__miPending[ID]={baseline:base,hasImg:HASIMG,clickedAt:Date.now(),
-   attachName:ATTACH?ATTACH.name:''};
+  window.__miPending[ID]={baseline:base,hasImg:HASIMG,hasAttach:HASFILE,clickedAt:Date.now(),
+   attachName:ATTACH?ATTACH.name:'',origName:ATTACH?(ATTACH.orig||''):''};
   if(window.__miPendingArm)window.__miPendingArm();
   send.e.click();
   log('clicked '+send.how+' "'+send.label+'"');
