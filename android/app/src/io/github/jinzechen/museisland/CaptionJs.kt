@@ -1,7 +1,7 @@
 package io.github.jinzechen.museisland
 
 /**
- * 岛字幕的页面读取（用户截图证实旧版坏了之后重写）。
+ * 岛字幕的页面读取（2026-12-21 11:05 用户截图证实旧版坏了之后重写）。
  *
  * 旧版病灶，日志实证：认角色选择器全落空（msgId=273 asst=0 role=0
  * testid=0 live=13），兜底的 aria-live 捞到的是整个聊天区，slice(0,4000)
@@ -18,18 +18,18 @@ package io.github.jinzechen.museisland
  *  - 扫描只查消息个数和跟踪中的几条，不再遍历聊天区。
  * 诊断只记结构、位置、长度和哈希，不记对话内容。
  *
- *  送达那块只在这里加了一行钩子：扫描入口调
- * `window.__miAckCheck(els)`（SendJs），让回执认领搭字幕已经在跑的
+ * 2026-12-21 送达那块只在这里加了一行钩子：扫描入口调
+ * `window.__nlAckCheck(els)`（SendJs），让回执认领搭字幕已经在跑的
  * 消息枚举，不另开全页扫描。字幕的角色判定和已读规则没动。
  */
 object CaptionJs {
     const val INSTALL = """
-try{if(!window.__miCapScan){
-var __capSeen={},__capTrack={},__capGroups={},__capBase=false,__capLoudAt=0,__capLastScan=0;
+try{if(!window.__nlCapScan){
+var __capSeen={},__capTrack={},__capGroups={},__capBase=false,__capLoudAt=0,__capLastScan=0,__capFileSent={};
 var __capSkip='script,style,noscript,template,svg,button,input,textarea,select,[role=button],[aria-hidden=true],[data-testid=thinking-status],[data-testid=citation-pill],[data-streamdown=code-block-header]';
 function __capDiag(s){try{window.IslandBridge.captionDiag(String(s).slice(0,900));}catch(e){}}
-function __capRms(){try{if(window.__miAn){var b=new Float32Array(window.__miAn.fftSize);window.__miAn.getFloatTimeDomainData(b);var s=0;for(var i=0;i<b.length;i++)s+=b[i]*b[i];window.__miRms=Math.sqrt(s/b.length);}}catch(e){}
- if((window.__miRms||0)>0.002)__capLoudAt=Date.now();return Date.now()-__capLoudAt<3000;}
+function __capRms(){try{if(window.__nlAn){var b=new Float32Array(window.__nlAn.fftSize);window.__nlAn.getFloatTimeDomainData(b);var s=0;for(var i=0;i<b.length;i++)s+=b[i]*b[i];window.__nlRms=Math.sqrt(s/b.length);}}catch(e){}
+ if((window.__nlRms||0)>0.002)__capLoudAt=Date.now();return Date.now()-__capLoudAt<3000;}
 function __capText(el){var out=[],w=document.createTreeWalker(el,NodeFilter.SHOW_TEXT,null,false),n;
  while((n=w.nextNode())){var p=n.parentElement,skip=false;
   while(p&&p!==el){if(p.matches&&p.matches(__capSkip)){skip=true;break;}p=p.parentElement;}
@@ -79,7 +79,7 @@ function __capLearn(els){
  parts.slice(0,8).forEach(__capDiag);}
 function __capClassify(el){
  var ex=__capExplicit(el);if(ex)return {role:ex,why:'attr'};
- // 真机:全部消息同一个类名签名(groups=1),结构分组分不出人,
+ // 2026-12-21真机:全部消息同一个类名签名(groups=1),结构分组分不出人,
  // 几何必须排前面;分组只在几乎全票一致时才兜底。
  var geo=__capGeom(el);
  if(geo.role)return {role:geo.role,why:'geom'};
@@ -88,28 +88,30 @@ function __capClassify(el){
   if(a+u>=8&&a/(a+u)>0.92)return {role:'assistant',why:'group-unanimous'};
   if(a+u>=8&&u/(a+u)>0.92)return {role:'user',why:'group-unanimous'};}
  return {role:'',why:'unknown'};}
-function __capFiles(el){var out=[],seen={};try{var as=el.querySelectorAll('a[href],[download]');
- for(var i=0;i<as.length;i++){var a=as[i],href=a.href||'';if(!href||seen[href])continue;
+function __capFiles(el){var out=[],seen={};try{var as=el.querySelectorAll('a[href],[download],img[src],video[src],audio[src],source[src]');
+ for(var i=0;i<as.length;i++){var a=as[i],href=a.href||a.currentSrc||a.src||'';if(!href||seen[href])continue;
   var dl=a.getAttribute?a.getAttribute('download'):null,path='';
   try{path=new URL(href,location.href).pathname;}catch(e){path=href;}
   var ext=(path.match(/\.([a-z0-9]{1,8})$/i)||[])[1]||'';
-  var known=/^(pdf|doc|docx|xls|xlsx|ppt|pptx|txt|md|csv|json|zip|apk|mp3|mp4|mov|wav|png|jpg|jpeg|gif|webp|html|xml|log|epub)$/i.test(ext);
-  if(!(dl!==null||known||/\/(download|downloads|attachment|attachments|files?)\//i.test(path)||href.indexOf('blob:')===0||href.indexOf('data:')===0))continue;
+  // s182 全部类型:有扩展名/download/blob/data/附件路径/媒体标签都算文件
+  var media=/^(IMG|VIDEO|AUDIO|SOURCE)$/.test(a.tagName);
+  if(!(dl!==null||media||ext||/\/(download|downloads|attachment|attachments|files?)\//i.test(path)||href.indexOf('blob:')===0||href.indexOf('data:')===0))continue;
+  if(/^(javascript:|#)/.test(href))continue;
   seen[href]=1;var name=(dl||'').trim();
   if(!name){var t=(a.textContent||'').trim().replace(/\s+/g,' ');if(/\.[a-z0-9]{1,8}$/i.test(t)&&t.length<120)name=t;}
   if(!name){try{name=decodeURIComponent(path.split('/').pop()||'');}catch(e){name=path.split('/').pop()||'';}}
   if(!name)name='download';var size='',p=a.parentElement;
   for(var d=0;d<3&&p;d++,p=p.parentElement){var m=(p.textContent||'').match(/(\d+(?:\.\d+)?\s*(?:B|KB|MB|GB))/i);if(m){size=m[1].replace(/\s+/g,'');break;}}
-  out.push({name:name.slice(0,120),url:href,size:size});if(out.length>=8)break;}}catch(e){}return out;}
-window.__miCapScan=function(){try{
+  out.push({name:name.slice(0,120),url:href,size:size});if(out.length>=12)break;}}catch(e){}return out;}
+window.__nlCapScan=function(){try{
  if(!window.IslandBridge||!document.body)return;
  var now=Date.now();if(now-__capLastScan<350)return;__capLastScan=now;
  var speaking=__capRms();
  var els=document.querySelectorAll('[data-message-id]');
- // 送达回执的钩子():挂在扫描入口,基线/批量加载/增量三条路
+ // 送达回执的钩子(2026-12-21):挂在扫描入口,基线/批量加载/增量三条路
  // 全经过它,回执不会被"批量标已读"或角色过滤吞掉。待确认表空的时候
  // 它第一行就返回,字幕判定一个字没动。认领逻辑在 SendJs.ACK_INSTALL。
- try{if(window.__miAckCheck)window.__miAckCheck(els);}catch(e){}
+ try{if(window.__nlAckCheck)window.__nlAckCheck(els);}catch(e){}
  if(!els.length)return;
  if(!__capBase){for(var i=0;i<els.length;i++)__capSeen[els[i].getAttribute('data-message-id')]=1;
   __capBase=true;__capLearn(els);return;}
@@ -128,15 +130,20 @@ window.__miCapScan=function(){try{
  var keys=Object.keys(__capTrack);
  if(keys.length>10)keys.slice(0,keys.length-10).forEach(function(k){delete __capTrack[k];});
  for(var i=Math.max(0,els.length-8);i<els.length;i++){var el=els[i],id=el.getAttribute('data-message-id');
+  // s182 文件实时同步:最近3条不论角色/是否跟踪,文件清单变了就报
+  if(i>=els.length-3){var ff=__capFiles(el),fj0=JSON.stringify(ff);
+   if(ff.length&&__capFileSent[id]!==fj0){__capFileSent[id]=fj0;
+    try{window.IslandBridge.captionFiles('m:'+id,fj0);}catch(e){}}}
   var tr=__capTrack[id];if(!tr)continue;
   var text=__capText(el),files=__capFiles(el);if(!text&&!files.length)continue;
   if(!tr.role){var c=__capClassify(el);tr.role=c.role;tr.why=c.why;
    if(!tr.role&&tr.lastLen>0&&text.length>tr.lastLen+8&&speaking){tr.role='assistant';tr.why='grew-while-speaking';
     __capDiag('classify-late id='+__capHash(id)+' assistant grew-while-speaking');}}
   tr.lastLen=text.length;
-  if(tr.role!=='assistant')continue;
   var fj=JSON.stringify(files);
-  if(fj!==tr.sentFiles){tr.sentFiles=fj;try{window.IslandBridge.captionFiles('m:'+id,fj);}catch(e){}}
+  if(fj!==tr.sentFiles){tr.sentFiles=fj;__capFileSent[id]=fj;
+   try{window.IslandBridge.captionFiles('m:'+id,fj);}catch(e){}}
+  if(tr.role!=='assistant')continue;
   if(!text||text===tr.sent)continue;tr.sent=text;
   try{window.IslandBridge.caption('m:'+id,text.slice(0,4000),'message-'+tr.why,!!speaking);}catch(e){}}
 }catch(e){}};

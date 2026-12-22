@@ -4,13 +4,14 @@
      没有进开源版,所以这里也没有签名级权限和 xposed 元数据。 -->
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="io.github.jinzechen.museisland"
-    android:versionCode="23"
-    android:versionName="0.3.11">
+    android:versionCode="24"
+    android:versionName="0.3.12">
     <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="34"/>
     <!-- 麦克风:语音通话要用;持续录音是默认关的可选项,打开才用同一权限 -->
     <uses-permission android:name="android.permission.RECORD_AUDIO"/>
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE"/>
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION"/>
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE"/>
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED"/>
@@ -119,5 +120,11 @@
                 <action android:name="io.github.jinzechen.museisland.WATCHDOG"/>
             </intent-filter>
         </receiver>
+            <activity android:name=".ScreenRecordActivity" android:exported="false"
+            android:launchMode="singleTop" android:taskAffinity=""
+            android:excludeFromRecents="true"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar"/>
+        <service android:name=".ScreenRecordService" android:exported="false"
+            android:foregroundServiceType="mediaProjection|microphone"/>
     </application>
 </manifest>

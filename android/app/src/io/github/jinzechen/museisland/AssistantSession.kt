@@ -192,7 +192,7 @@ class AssistantSession(ctx: Context) : VoiceInteractionSession(ctx) {
                 val lp = it.layoutParams as FrameLayout.LayoutParams
                 lp.bottomMargin = if (up) ime + dp(76) else dp(240); it.layoutParams = lp
             }
-            val webInset = PanelMetrics.bottomBase(context, ime, nav)
+            val webInset = PanelMetrics.bottomBase(context, ime, nav) + if (up) dp(16) else 0
             WebCapsule.get(context).setWebSafeInsets(state.safeLeftPx, state.safeRightPx)
             WebCapsule.get(context).setWebBottomInset(webInset)
             updateBackdropBand(rootH, webInset)
@@ -310,6 +310,10 @@ class AssistantSession(ctx: Context) : VoiceInteractionSession(ctx) {
             },
             onExtract = { extractText() },
             onToggleRecording = { toggleRecording() },
+            onScreenRecord = {
+                if (!ScreenRecordActivity.toggle(ctx)) addMsg("录屏没拉起来，你再点一次试试。")
+                else if (!ScreenRecordState.recording) collapse("screen-record")
+            },
             onLog = {
                 RunLog.i("按钮", "你点了日志 | 通话=" + WebCapsule.get(context).callStageName())
                 // 单实例第一道闸就在状态机：已经在日志态，连点直接忽略
@@ -488,6 +492,11 @@ class AssistantSession(ctx: Context) : VoiceInteractionSession(ctx) {
         val iw: (Int) -> Unit = { h.post { applyImeLayout("窗口表") } }
         imeWatchListener = iw; ImeWatch.listeners.add(iw)
         SendQueue.listener = { bubbles -> renderQueue(bubbles) }
+        ScreenRecordState.addListener {
+            ScreenRecordState.notice?.let { n -> ScreenRecordState.notice = null; addMsg(n) }
+            panel?.refreshScreenRecordBtn()
+        }
+        DownloadSync.addListener { msg -> addMsg(msg) }
         renderQueue(SendQueue.bubbles())
         return root
     }
@@ -1082,9 +1091,20 @@ class AssistantSession(ctx: Context) : VoiceInteractionSession(ctx) {
         if (capId.isNotEmpty() && capId != baselineCaptionId) {
             panel?.chat?.upsertCaption(capId, IslandState.lastCaptionText)
             if (IslandState.lastCaptionFilesId == capId)
-                panel?.chat?.setCaptionFiles(capId, IslandState.lastCaptionFilesJson) { f ->
-                    WebCapsule.get(context).downloadFile(f.name, f.url)
-                }
+                panel?.chat?.setCaptionFiles(capId, IslandState.lastCaptionFilesJson,
+                    { f -> WebCapsule.get(context).downloadFile(f.name, f.url) },
+                    { f ->
+                        addMsg("正在打开预览「" + f.name + "」…")
+                        WebCapsule.get(context).fetchFileText(f.url) { text ->
+                            if (text == null) addMsg("「" + f.name + "」预览没取到内容，点下载钮可直接下载。")
+                            else {
+                                panel?.mdPreview?.onDownload = {
+                                    WebCapsule.get(context).downloadFile(f.name, f.url)
+                                }
+                                panel?.mdPreview?.show(f.name, text)
+                            }
+                        }
+                    })
         }
         // 状态过期了形象也回常态：页面冻住时头像 sha 跟状态词一起冻，
         // 只修文字不修形象，岛和面板还是会挂着一副旧活儿的样子

@@ -43,6 +43,17 @@ import java.net.URL
  * HIG feedback.md：任务成败要明说、失败要说清为什么；下载是
  * 非打断反馈，用 toast + 系统通知，不弹模态框挡对话。
  */
+/** 下载同步:长按页与网页面同一条下载链,状态两边都报。 */
+object DownloadSync {
+    private val listeners = java.util.concurrent.CopyOnWriteArrayList<(String) -> Unit>()
+    fun addListener(l: (String) -> Unit) { if (!listeners.contains(l)) listeners.add(l) }
+    fun emit(msg: String) {
+        Handler(Looper.getMainLooper()).post {
+            listeners.forEach { try { it(msg) } catch (e: Exception) {} }
+        }
+    }
+}
+
 object WebDownload {
     private const val BRIDGE = "IslandDownload"
     private val main = Handler(Looper.getMainLooper())
@@ -161,7 +172,7 @@ object WebDownload {
             val id = dm.enqueue(req)
             synchronized(pending) { pending[id] = name }
             RunLog.i("下载", "系统下载已排队 id=" + id + " name=" + name)
-            toast(ctx, "正在下载 " + name + "，完事在 Download 文件夹")
+            toast(ctx, "正在下载 " + name + "，完事在 Download 文件夹"); DownloadSync.emit("正在下载「" + name + "」，完事落 Download 文件夹，长按页和网页同步。")
         } catch (e: Exception) {
             // 系统下载起不来别直接认输：自家带 cookie 流式抓一份
             RunLog.w("下载", "系统下载没起成(" + e.message + ")，改自家抓取")
@@ -217,7 +228,7 @@ object WebDownload {
                     publishMediaStore(ctx, tmp, name, mime)
                 else publishLegacy(tmp, name)
                 RunLog.i("下载", "已存 Download/" + shown + " " + tmp.length() + "B")
-                main.post { toast(ctx, "下载好了：" + shown + "（Download 文件夹）") }
+                main.post { toast(ctx, "下载好了：" + shown + "（Download 文件夹）") }; DownloadSync.emit("下载好了：「" + shown + "」已落 Download 文件夹。")
             } catch (e: Exception) {
                 // MediaStore 也失败时至少留一份在 App 专属目录，明说位置
                 try {
@@ -309,13 +320,13 @@ object WebDownload {
                                     DownloadManager.COLUMN_LOCAL_URI)) } catch (e: Exception) { "" }
                                 RunLog.i("下载", "系统下载完成 " + name + " 字节=" + bytes +
                                     " 落点=" + local + " (系统DownloadManager,非aria2)")
-                                toast(c, "下载好了：" + name + "（Download 文件夹）")
+                                toast(c, "下载好了：" + name + "（Download 文件夹）"); DownloadSync.emit("下载好了：「" + name + "」已落 Download 文件夹。")
                             } else {
                                 val reason = cur.getInt(cur.getColumnIndexOrThrow(
                                     DownloadManager.COLUMN_REASON))
                                 RunLog.w("下载", "系统下载失败 " + name +
                                     " status=" + status + " reason=" + reason)
-                                toast(c, "下载失败：" + name + "（系统原因码 " + reason + "）")
+                                toast(c, "下载失败：" + name + "（系统原因码 " + reason + "）"); DownloadSync.emit("下载失败：「" + name + "」（系统原因码 " + reason + "）。")
                             }
                         }
                     }

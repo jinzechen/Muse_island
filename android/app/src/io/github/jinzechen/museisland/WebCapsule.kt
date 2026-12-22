@@ -324,6 +324,7 @@ class WebCapsule private constructor(c: Context) {
                         try { v.evaluateJavascript(DARK_JS, null) } catch (ignored: Exception) {}
                         pushAssistantName()
                         try { v.evaluateJavascript(SELECTION_JS, null) } catch (ignored: Exception) {}
+                        try { v.evaluateJavascript(MD_RENDER_JS, null) } catch (ignored: Exception) {}
                         try { v.evaluateJavascript(JS_INSTALL, null) } catch (ignored: Exception) {} // 尽早装通话声道钩子
                         CookieManager.getInstance().flush()
                         if (!captureReloaded && !healthReason.startsWith("http") &&
@@ -656,6 +657,20 @@ class WebCapsule private constructor(c: Context) {
 
     /** 用户点「立刻再试一次」：失败后是新一轮；还在拨就别傻等，立刻换下一招。 */
     /** s144 文件卡点按下载：复用 WebDownload 通道落 Download。 */
+    fun fetchFileText(url: String, cb: (String?) -> Unit) {
+        main.post {
+            val wv = web
+            if (wv == null) { cb(null); return@post }
+            val js = "(async()=>{try{var r=await fetch(" + org.json.JSONObject.quote(url) +
+                ",{credentials:'include'});var t=await r.text();return t.slice(0,524288);}catch(e){return '';}})()"
+            wv.evaluateJavascript(js) { v ->
+                val t = try { org.json.JSONArray("[" + (v ?: "null") + "]").optString(0) }
+                    catch (e: Exception) { "" }
+                cb(t.ifEmpty { null })
+            }
+        }
+    }
+
     fun downloadFile(name: String, url: String) {
         main.post {
             val wv = web
@@ -2618,6 +2633,31 @@ class WebCapsule private constructor(c: Context) {
         // 选字/编辑状态探针：只报布尔不报内容。HIG edit-menus：优先
         // 系统编辑菜单、长按唤出、非编辑文字也要能选能复制——咱们不
         // 自制复制菜单，只把系统菜单的路（焦点+手势让行）修通。
+        // s181 网页裸MD文本页正常渲染:整页只有一个pre且像markdown才动手,不碰正常页面
+        const val MD_RENDER_JS = """
+(function(){try{if(window.__nlMdDone)return;var pre=document.querySelector('body>pre');
+if(!pre||document.body.children.length>2)return;var t=pre.textContent||'';
+if(!/^#{1,6} |\n#{1,6} |\n[-*] |\n\|/.test(t))return;window.__nlMdDone=1;
+function esc(s){return s.replace(/&/g,'&amp;').replace(/</g,'&lt;');}
+function inl(s){return esc(s).replace(/\*\*([^*]+)\*\*/g,'<b>$1</b>')
+ .replace(/`([^`]+)`/g,'<code>$1</code>')
+ .replace(/\[([^\]]+)\]\(([^)]+)\)/g,'<a href="$2">$1</a>');}
+var lines=t.split('\n'),out=[],code=false;
+for(var i=0;i<lines.length;i++){var l=lines[i];
+ if(l.trim().indexOf('```')===0){out.push(code?'</pre>':'<pre>');code=!code;continue;}
+ if(code){out.push(esc(l));continue;}
+ var m=l.match(/^(#{1,6})\s+(.*)/);
+ if(m){out.push('<h'+m[1].length+'>'+inl(m[2])+'</h'+m[1].length+'>');continue;}
+ if(/^\s*[-*+]\s+/.test(l)){out.push('<li>'+inl(l.replace(/^\s*[-*+]\s+/,''))+'</li>');continue;}
+ if(l.trim().charAt(0)==='|'){var c=l.trim().replace(/^\||\|$/g,'').split('|');
+  if(c.every(function(x){return /^:?-{2,}:?$/.test(x.trim());}))continue;
+  out.push('<div>'+c.map(function(x){return inl(x.trim());}).join(' &nbsp; ')+'</div>');continue;}
+ if(!l.trim()){out.push('<br>');continue;}
+ out.push('<p>'+inl(l.trim())+'</p>');}
+var d=document.createElement('div');
+d.style.cssText='padding:20px 18px 60px;font:16px/1.55 -apple-system,sans-serif;color:#eee;word-break:break-word';
+d.innerHTML=out.join('\n');pre.replaceWith(d);}catch(e){}})();
+"""
         const val SELECTION_JS = """
 try{if(!window.__miSelHook){window.__miSelHook=1;
 var __miEd=function(e){return !!(e&&(e.tagName==='INPUT'||e.tagName==='TEXTAREA'||e.isContentEditable));};

@@ -44,6 +44,7 @@ class PanelActions(
     val onAnalyzeWindow: () -> Unit = {},
     val onExtract: () -> Unit = {},
     val onToggleRecording: () -> Unit = {},
+    val onScreenRecord: () -> Unit = {},
     val onLog: (() -> Unit)? = null,
     val onPlus: (() -> Unit)? = null,
     val onSend: (String) -> Unit = {},
@@ -95,6 +96,7 @@ class IslandPanel(ctx: Context, private val actions: PanelActions) : FrameLayout
     val energyBar = WaveformView(ctx)
     val avatar = IslandAvatarView(ctx)
     val input: EditText
+    val mdPreview = MdPreviewView(ctx)
 
     private val content = LinearLayout(ctx)
     private val header = LinearLayout(ctx)
@@ -110,6 +112,7 @@ class IslandPanel(ctx: Context, private val actions: PanelActions) : FrameLayout
     private var crashUnread = false
     private val actionRow = LinearLayout(ctx)
     private val recordingBtn: Button
+    private val screenRecordBtn: Button
     private val inputRow = LinearLayout(ctx)
 
     private var screenH = 0
@@ -236,11 +239,14 @@ class IslandPanel(ctx: Context, private val actions: PanelActions) : FrameLayout
         val extract = round("screen-text",
             "提取当前屏幕文字，点了才读当下这一屏，结果进对话流") { actions.onExtract() }
         recordingBtn = round("record-pause", "暂停守护录音") { actions.onToggleRecording() }
-        for ((i, btn) in listOf(crop, look, extract, recordingBtn).withIndex()) {
-            actionRow.addView(btn, LinearLayout.LayoutParams(dp(48), dp(48)).apply { // s154命中48≥44
-                if (i > 0) leftMargin = dp(20)
+        screenRecordBtn = round("screen-record", "录屏，点一下开始录，录完发到长按页") { actions.onScreenRecord() }
+        for ((i, btn) in listOf(crop, look, extract, screenRecordBtn, recordingBtn).withIndex()) {
+            actionRow.addView(btn, LinearLayout.LayoutParams(dp(48), dp(48)).apply {
+                if (i > 0) leftMargin = dp(14)
             })
         }
+        ScreenRecordState.addListener { refreshScreenRecordBtn() }
+        refreshScreenRecordBtn()
         content.addView(actionRow, LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT, dp(48)).apply { topMargin = dp(4) }) // s154
 
@@ -293,6 +299,8 @@ class IslandPanel(ctx: Context, private val actions: PanelActions) : FrameLayout
                 content.layoutParams = clp
             }
         }
+        addView(mdPreview, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
+        mdPreview.onClose = { mdPreview.hide() }
         layoutContent(keyboard = false, sheetBottomGap = dp(8))
     }
 
@@ -458,6 +466,18 @@ class IslandPanel(ctx: Context, private val actions: PanelActions) : FrameLayout
         b.background = rippleOf(roundedBg(IslandColors.GLASS_FILL, dp(999).toFloat(),
             if (on) IslandColors.YELLOW else IslandColors.BORDER_SOFT, dp(if (on) 2 else 1)))
         b.contentDescription = if (on) "运行日志，有一次崩溃没看" else "运行日志，能翻、能一键发到会话"
+    }
+
+    fun refreshScreenRecordBtn() {
+        val rec = ScreenRecordState.recording
+        setButtonIcon(screenRecordBtn, if (rec) "screen-stop" else "screen-record",
+            IslandColors.TEXT, 22)
+        screenRecordBtn.text = if (rec) ScreenRecordState.elapsedText() else ""
+        screenRecordBtn.textSize = 10f
+        screenRecordBtn.setTextColor(IslandColors.RED)
+        screenRecordBtn.contentDescription = if (rec)
+            "录屏中 " + ScreenRecordState.elapsedText() + "，点这里停止并发送"
+            else "录屏，点一下开始录，录完发到长按页"
     }
 
     fun setRecordingPaused(paused: Boolean) {

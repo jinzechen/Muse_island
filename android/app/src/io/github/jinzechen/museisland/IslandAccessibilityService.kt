@@ -66,8 +66,10 @@ class IslandAccessibilityService : AccessibilityService() {
             try {
                 val dm = resources.displayMetrics
                 val realH = try {
-                    getSystemService(android.view.WindowManager::class.java)
-                        ?.maximumWindowMetrics?.bounds?.height() ?: dm.heightPixels
+                    val wm = getSystemService(android.view.WindowManager::class.java)
+                    val p = android.graphics.Point()
+                    @Suppress("DEPRECATION") wm?.defaultDisplay?.getRealSize(p)
+                    if (p.y > 0) p.y else dm.heightPixels
                 } catch (ignored: Exception) { dm.heightPixels }
                 ImeWatch.update(windows ?: emptyList(), realH)
             } catch (ignored: Exception) {}

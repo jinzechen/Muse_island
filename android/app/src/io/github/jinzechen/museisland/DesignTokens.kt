@@ -288,6 +288,16 @@ class LineIcon(
                 line(-2.4f, -3.8f, -2.4f, 3.8f, w); line(2.4f, -3.8f, 2.4f, 3.8f, w)
                 dot(7.6f, -7.6f, 2f, accent)
             }
+            "screen-record" -> {
+                roundRect(-9.5f, -7f, 9.5f, 7f, 3f)
+                dot(0f, 0f, 3.4f, IslandColors.RED)
+            }
+            "screen-stop" -> {
+                roundRect(-9.5f, -7f, 9.5f, 7f, 3f)
+                val r = Paint(fill).apply { color = IslandColors.RED }
+                c.drawRoundRect(RectF(cx - 3.4f * u, cy - 3.4f * u, cx + 3.4f * u, cy + 3.4f * u),
+                    1.2f * u, 1.2f * u, r)
+            }
             "record" -> { c.drawCircle(cx, cy, 8.2f * u, p); dot(0f, 0f, 3.6f, accent) }
             "record-off" -> { c.drawCircle(cx, cy, 8.2f * u, p); line(-6f, 6f, 6f, -6f) }
             "log" -> {

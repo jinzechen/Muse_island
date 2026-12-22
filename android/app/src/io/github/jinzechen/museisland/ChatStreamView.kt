@@ -107,7 +107,8 @@ class ChatStreamView(ctx: Context) : FrameLayout(ctx) {
      * 清单签名没变不重渲染（去抖，不闪）；纯文件消息建条目藏空文本。
      * HIG：文件名中间省略保扩展名、副行带大小、命中区≥48dp、成败就近明说。
      */
-    fun setCaptionFiles(id: String, json: String, onDownload: (WebFile) -> Unit) {
+    fun setCaptionFiles(id: String, json: String, onDownload: (WebFile) -> Unit,
+        onPreview: (WebFile) -> Unit = onDownload) {
         val files = ArrayList<WebFile>()
         try {
             val arr = org.json.JSONArray(json)
@@ -140,7 +141,7 @@ class ChatStreamView(ctx: Context) : FrameLayout(ctx) {
                 minimumHeight = dp(56)
                 isClickable = true
                 contentDescription = "文件 " + f.name + "，点按下载到 Download 文件夹"
-                setOnClickListener { onDownload(f) }
+                setOnClickListener { if (f.name.endsWith(".md", true)) onPreview(f) else onDownload(f) }
             }
             val btn = iconOnlyButton(context, "download",
                 "下载 " + f.name + " 到 Download 文件夹",
