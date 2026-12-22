@@ -1,5 +1,13 @@
 # 更新记录
 
+## 0.3.2（2026-12-23）
+
+- 键盘零座位：KeyboardState 收口单一真值，键盘起 webInset=ime
+  不再多留座位，网页端去音量条/按钮给键盘让路（学 Kongbai
+  muse-android 的 adjustResize 思路）。
+- 音量声道：250ms watchdog 守媒体路，冷却 1500→200ms 快放
+  通信模式，防通话把全局音量键污染成电话声道；真电话不碰。
+
 ## 0.3.1（2026-12-22）
 
 - 锁屏闸：supportsLaunchVoiceAssistFromKeyguard 改 false，会话/

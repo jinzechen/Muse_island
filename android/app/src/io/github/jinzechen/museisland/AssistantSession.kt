@@ -149,7 +149,7 @@ class AssistantSession(ctx: Context) : VoiceInteractionSession(ctx) {
                 val lp = it.layoutParams as FrameLayout.LayoutParams
                 lp.bottomMargin = ime + dp(76); it.layoutParams = lp // s69 同上
             }
-            val webInset = ime + dp(6)
+            val ks = KeyboardState(ime, up); val webInset = ks.imePx // s107零座位
             WebCapsule.get(ctx).setWebBottomInset(webInset)
             // 底带只留上带：下沿收到键盘上沿上方，键盘区不画底
             updateBackdropBand(rootH, webInset)

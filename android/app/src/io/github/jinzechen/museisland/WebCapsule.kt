@@ -409,7 +409,7 @@ class WebCapsule private constructor(c: Context) {
      */
     private fun releaseAudioChannel(why: String) {
         val now = System.currentTimeMillis()
-        if (now - lastReleaseAt < 1500) return
+        if (now - lastReleaseAt < 200) return // v51音量全局污染:快放
         try {
             val tm = ctx.getSystemService(Context.TELECOM_SERVICE) as? android.telecom.TelecomManager
             if (tm?.isInCall == true) return
@@ -429,7 +429,9 @@ class WebCapsule private constructor(c: Context) {
         } catch (e: Exception) { Log.w(TAG, "release audio", e) }
     }
 
+    private var audioWatchdogStarted=false
     private fun maintainAudioMode() {
+        if(!audioWatchdogStarted){audioWatchdogStarted=true; val r=object:Runnable{override fun run(){releaseAudioChannel("watchdog250ms"); main.postDelayed(this,250)}}; main.postDelayed(r,250)} // v51:250ms守媒体路防全局污染
         // 不再周期 setSpeakerphoneOn/setCommunicationDevice 重申通信态。
         // 轮询每轮只查模式：被顶成通信态就放回媒体路（通话中也一样，
         // 下行是预建 MEDIA 流，不靠通信模式出声）。
