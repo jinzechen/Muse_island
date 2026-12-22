@@ -107,36 +107,64 @@ function __capFiles(el){var out=[],seen={};try{var as=el.querySelectorAll('a[hre
   function __fn(t){t=(t||'').trim().replace(/\s+/g,' ');
    var m=t.match(/[^\s/\\:*?"<>|]{1,100}\.(md|markdown|pdf|docx?|xlsx?|pptx?|txt|csv|json|zip|mp4|mov|mp3|wav|png|jpe?g|gif|webp|apk)\b/i);
    return m?m[0]:'';}
-  function __hashy(n){return /^[a-f0-9]{16,}$/i.test(n.replace(/\.[a-z0-9]+$/i,''));}
+  // s220:哈希判定认带横杠/下划线的UUID形态,不然哈希名被当真名全程放行
+  function __hashy(n){var s=(n||'').replace(/\.[a-z0-9]+$/i,'').replace(/[-_]/g,'');
+   return /^[a-f0-9]{16,}$/i.test(s);}
+  function __txt(node){try{return node.innerText||node.textContent||'';}catch(e){return node.textContent||'';}}
+  // 卡面文本:逐层祖先innerText(保留分行),上限600防串到整条消息
+  function __cardText(){var node=a,best='';
+   for(var d=0;d<8&&node;d++,node=node.parentElement){
+    var t=__txt(node);if(t.length>600)continue;
+    // 最小的含类型字/文件名的祖先就是卡本身,别串到整条消息正文
+    if(t.length<=300&&(__fn(t)||/\b(MD|MARKDOWN|PDF|DOCX?|XLSX?|PPTX?|TXT|CSV|JSON|ZIP|MP4|MOV|MP3|WAV|APK)\b/i.test(t)))return t;
+    if(t.length<=300&&t.trim().length>best.trim().length)best=t;}
+   return best;}
+  var cardText=__cardText();
+  // 类型字:卡面文字>卡内图标img名(markdown.0-hash.png)>URL扩展名
+  function __kind(){var m=cardText.match(/\b(MD|MARKDOWN)\b/i)||
+    cardText.match(/\b(PDF|DOCX?|XLSX?|PPTX?|TXT|CSV|JSON|ZIP|MP4|MOV|MP3|WAV|APK)\b/i);
+   if(m)return m[1].toLowerCase()==='markdown'?'md':m[1].toLowerCase();
+   var node=a;
+   for(var d=0;d<8&&node;d++,node=node.parentElement){
+    if((node.textContent||'').length>600)continue;
+    var ims=node.querySelectorAll?node.querySelectorAll('img[src]'):[];
+    for(var ii=0;ii<ims.length;ii++){var s2=(ims[ii].getAttribute('src')||'')+' '+(ims[ii].getAttribute('alt')||'');
+     var im2=s2.match(/(markdown|md|pdf|docx?|xlsx?|pptx?|zip|mp4|mp3|txt|csv|json|apk)[._-]/i);
+     if(im2)return im2[1].toLowerCase()==='markdown'?'md':im2[1].toLowerCase();}}
+   return ext?ext.toLowerCase():'';}
+  var kind=__kind();
   if(!name||__hashy(name)){var cand=[a.getAttribute&&a.getAttribute('aria-label'),
     a.getAttribute&&a.getAttribute('title'),a.getAttribute&&a.getAttribute('data-filename'),
     a.getAttribute&&a.getAttribute('alt')];
-   for(var ci=0;ci<cand.length&&!__fn(name);ci++){var f0=__fn(cand[ci]);if(f0)name=f0;}}
-  if(!__fn(name)){var node=a;
-   for(var d2=0;d2<6&&node;d2++,node=node.parentElement){
-    if((node.textContent||'').length>220)continue;
-    var f1=__fn(node.textContent);if(f1&&!__hashy(f1)){name=f1;break;}}}
+   try{var q=new URL(href,location.href).searchParams;
+    cand.push(q.get('filename'),q.get('name'),q.get('download'));}catch(e){}
+   for(var ci=0;ci<cand.length&&!__fn(name);ci++){var f0=__fn(cand[ci]);if(f0&&!__hashy(f0))name=f0;}}
+  if(!__fn(name)||__hashy(name)){var node=a;
+   for(var d2=0;d2<8&&node;d2++,node=node.parentElement){
+    var at=[node.getAttribute&&node.getAttribute('aria-label'),
+     node.getAttribute&&node.getAttribute('title'),
+     node.getAttribute&&node.getAttribute('data-filename')];
+    var got='';
+    for(var ai=0;ai<at.length&&!got;ai++){var fa=__fn(at[ai]);if(fa&&!__hashy(fa))got=fa;}
+    if(!got&&(node.textContent||'').length<=600){
+     var f1=__fn(__txt(node));if(f1&&!__hashy(f1))got=f1;}
+    if(got){name=got;break;}}}
   if(!name||__hashy(name)){try{name=decodeURIComponent(path.split('/').pop()||'');}catch(e){name=path.split('/').pop()||'';}}
   if(!name)name='download';
-  if(__hashy(name))name='文件';
-  // s211:卡面「真名+MD类型字」无扩展名时合成真名,不许用图标名
-  if(name==='文件'||/^(markdown|md|pdf|docx?|xlsx?|pptx?|zip)[._-]/i.test(name)){
-   var node2=a,ct2='';
-   for(var d4=0;d4<6&&node2;d4++,node2=node2.parentElement){
-    if((node2.textContent||'').length<=220)ct2=node2.textContent||'';
-    if(ct2.trim().length>=4)break;}
-   var tm=ct2.match(/\b(MD|MARKDOWN|PDF|DOCX?|XLSX?|PPTX?|TXT|CSV|JSON|ZIP|MP4|MOV|MP3|WAV|APK)\b/i);
-   var lines=ct2.split(/\n|\s{2,}/).map(function(x){return x.trim();})
-     .filter(function(x){return x.length>=2&&x.length<=80&&!/^(MD|MARKDOWN|PDF|DOCX?|XLSX?|PPTX?|TXT|CSV|JSON|ZIP|MP4|MOV|MP3|WAV|APK|PNG|JPG)$/i.test(x)&&!/^\d+(\.\d+)?\s*(B|KB|MB|GB)$/i.test(x);});
-   if(tm&&lines.length)name=lines[0].replace(/\.(md|markdown|pdf|docx?|xlsx?|pptx?|txt|csv|json|zip|mp4|mov|mp3|wav|apk)$/i,'')+'.'+(tm[1].toLowerCase()==='markdown'?'md':tm[1].toLowerCase());}
-  // s192:卡名无扩展名时从卡面类型字(MD/PDF等)补扩展名,预览/下载才认得出
-  if(!/\.[a-z0-9]{1,8}$/i.test(name)){var card=a,ct='';
-   for(var d3=0;d3<6&&card;d3++,card=card.parentElement)ct+=' '+(card.textContent||'');
-   // s202:md卡图标常是png,类型字同现时md优先,不许识别成markdown png
-   var em=ct.match(/\b(MD|MARKDOWN)\b/i)||ct.match(/\b(PDF|DOCX?|XLSX?|PPTX?|TXT|CSV|JSON|ZIP|MP4|MOV|MP3|WAV|PNG|JPG|JPEG|GIF|WEBP|APK)\b/);
-   if(em)name=name+'.'+(em[1].toLowerCase()==='markdown'?'md':em[1].toLowerCase());}
-  var size='',p=a.parentElement;
-  for(var d=0;d<3&&p;d++,p=p.parentElement){var m=(p.textContent||'').match(/(\d+(?:\.\d+)?\s*(?:B|KB|MB|GB))/i);if(m){size=m[1].replace(/\s+/g,'');break;}}
+  // s220:哈希名/无扩展名都合成真名——卡面名行(滤掉哈希/类型字/大小/动作词)+kind
+  if(__hashy(name)||name==='文件'||!/\.[a-z0-9]{1,8}$/i.test(name)||
+     /^(markdown|md|pdf|docx?|xlsx?|pptx?|zip)[._-]/i.test(name)){
+   var lines=cardText.split(/\n/).map(function(x){return x.trim();})
+     .filter(function(x){return x.length>=2&&x.length<=80&&!__hashy(x)&&
+      !/^(MD|MARKDOWN|PDF|DOCX?|XLSX?|PPTX?|TXT|CSV|JSON|ZIP|MP4|MOV|MP3|WAV|APK|PNG|JPG|下载|预览|打开|点按预览)$/i.test(x)&&
+      !/^\d+(\.\d+)?\s*(B|KB|MB|GB)$/i.test(x);});
+   if(lines.length&&(__hashy(name)||name==='文件'||
+      /^(markdown|md|pdf|docx?|xlsx?|pptx?|zip)[._-]/i.test(name)))
+    name=lines[0].replace(/\.(md|markdown|pdf|docx?|xlsx?|pptx?|txt|csv|json|zip|mp4|mov|mp3|wav|apk)$/i,'');
+   if(kind&&!/\.[a-z0-9]{1,8}$/i.test(name))name=name+'.'+kind;
+   if(__hashy(name))name=kind?('文件.'+kind):'文件';}
+  var size='';var sm=cardText.match(/(\d+(?:\.\d+)?\s*(?:B|KB|MB|GB))/i);
+  if(sm)size=sm[1].replace(/\s+/g,'');
   var thumb='';try{var im=a.tagName==='IMG'?a:(a.querySelector?a.querySelector('img[src]'):null);
    if(im){var ir=im.getBoundingClientRect();
     if(ir.width>72||ir.height>72)thumb=im.currentSrc||im.src||'';}
@@ -146,7 +174,12 @@ function __capFiles(el){var out=[],seen={};try{var as=el.querySelectorAll('a[hre
    var os=out[oi].name.toLowerCase().replace(/\.[a-z0-9]+$/,'').replace(/^(markdown|md|pdf|docx?|xlsx?|pptx?|zip)[._-]/,'');
    if(os===stem||out[oi].url===href){dup=true;break;}}
   if(dup)continue;
-  out.push({name:name.slice(0,120),url:href,size:size,thumb:thumb});if(out.length>=12)break;}}catch(e){}return out;}
+  var dk=href+'|'+name+'|'+kind;
+  if(!window.__capFileDiag)window.__capFileDiag={};
+  if(!window.__capFileDiag[dk]){window.__capFileDiag[dk]=1;
+   __capDiag('file kind='+(kind||'-')+' nameClass='+(__hashy(name)?'hash':'real')+
+    ' nameLen='+name.length+' size='+(size?'yes':'no'));}
+  out.push({name:name.slice(0,120),url:href,size:size,thumb:thumb,kind:kind});if(out.length>=12)break;}}catch(e){}return out;}
 window.__nlCapScan=function(){try{
  if(!window.IslandBridge||!document.body)return;
  var now=Date.now();if(now-__capLastScan<350)return;__capLastScan=now;

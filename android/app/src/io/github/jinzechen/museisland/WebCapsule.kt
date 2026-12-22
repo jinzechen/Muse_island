@@ -2574,9 +2574,20 @@ class WebCapsule private constructor(c: Context) {
             IslandState.postCaption(id, text, speaking)
         }
 
-        /** s144 网页消息里的文件清单，只进内存，日志只记个数。 */
+        /** s144 网页消息里的文件清单;s220日志记个数/kind/名字形态,不记文件名正文。 */
         @android.webkit.JavascriptInterface
         fun captionFiles(id: String, json: String) {
+            try {
+                val arr = org.json.JSONArray(json)
+                val shapes = (0 until arr.length()).map { i ->
+                    val o = arr.optJSONObject(i)
+                    val nm = o?.optString("name") ?: ""
+                    (o?.optString("kind")?.ifEmpty { "-" } ?: "-") + "/" +
+                        if (ChatStreamView.WebFile.isHashy(nm)) "hash" else "real" +
+                        "/len" + nm.length
+                }
+                RunLog.i("文件卡", "上报 " + arr.length() + " 个 " + shapes.joinToString(","))
+            } catch (ignored: Exception) {}
             IslandState.postCaptionFiles(id, json)
         }
 

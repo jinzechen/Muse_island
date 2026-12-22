@@ -1077,13 +1077,27 @@ class AssistantSession(ctx: Context) : VoiceInteractionSession(ctx) {
         pv.onDownload = { WebCapsule.get(context).downloadFile(f.name, f.url) }
         pv.onShare = { WebCapsule.get(context).shareFile(f.name, f.url) }
         addMsg("正在打开预览「" + f.name + "」…")
-        if (f.isText) {
+        if (f.mayBeText) {
+            // s220:未知/无扩展名先取正文,可读就渲染(md认标题/标记),不可读退二进制
             WebCapsule.get(context).fetchFileText(f.url) { text ->
-                if (text == null) addMsg("「" + f.name + "」预览没取到内容，点下载钮可直接下载。")
-                else if (f.isMd) pv.show(f.name, text) else pv.showText(f.name, text)
+                val readable = text != null && text.take(4096).let { h ->
+                    h.isNotEmpty() && h.count { it.code < 9 || it.code in 14..31 ||
+                        it.code == 0xFFFD } < h.length * 0.02 }
+                when {
+                    readable && (f.isMd || text!!.trimStart().startsWith("#")) ->
+                        pv.show(f.name, text!!)
+                    readable -> pv.showText(f.name, text!!)
+                    f.isText -> addMsg("「" + f.name + "」预览没取到内容，点下载钮可直接下载。")
+                    else -> previewWebFileBytes(f)
+                }
             }
             return
         }
+        previewWebFileBytes(f)
+    }
+
+    private fun previewWebFileBytes(f: ChatStreamView.WebFile) {
+        val pv = panel?.mdPreview ?: return
         WebCapsule.get(context).fetchFileBytes(f.name, f.url) { file ->
             if (file == null) {
                 pv.showInfo(f.name, "预览没取到内容（文件太大或网络问题）。\n点右上下载钮落 Download，或共享钮用其他软件打开。")

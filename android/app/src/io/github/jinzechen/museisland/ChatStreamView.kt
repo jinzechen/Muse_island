@@ -35,6 +35,13 @@ class ChatStreamView(ctx: Context) : FrameLayout(ctx) {
 
     enum class Who { MUSEISLAND, USER, NOTICE }
 
+    /** s220:取回的正文可读才上摘录,二进制乱码不许糊卡面。 */
+    private fun isReadableText(t: String): Boolean {
+        val head = t.take(4096); if (head.isEmpty()) return false
+        val bad = head.count { it.code < 9 || it.code in 14..31 || it.code == 0xFFFD }
+        return bad < head.length * 0.02
+    }
+
     class Entry internal constructor(
         val key: String, val who: Who, val root: LinearLayout,
         val text: TextView, val meta: TextView, val actions: LinearLayout,
@@ -100,21 +107,46 @@ class ChatStreamView(ctx: Context) : FrameLayout(ctx) {
     }
 
     /** s144 网页端文件条目：名字/地址/大小，点按下载到 Download。 */
-    class WebFile(val name: String, val url: String, val size: String,
-                  val thumb: String = "") {
-        val ext: String get() = name.substringAfterLast('.', "").lowercase()
+    class WebFile(rawName: String, val url: String, val size: String,
+                  val thumb: String = "", val kind: String = "") {
+        // s220:哈希/UUID名不许上卡,兜底真名带扩展名,下载落盘也不用哈希名
+        val name: String = if (isHashy(rawName))
+            if (kind.isNotEmpty()) "文件." + kind else "文件" else rawName
+        val nameWasHash: Boolean = isHashy(rawName)
+        // s220:ext依次认卡名扩展名、JS上报kind、URL扩展名
+        val ext: String get() {
+            val byName = name.substringAfterLast('.', "").lowercase()
+            if (byName in KNOWN_EXT) return if (byName == "markdown") "md" else byName
+            if (kind.isNotEmpty()) return kind
+            val byUrl = url.substringBefore('?').substringAfterLast('.', "").lowercase()
+            return if (byUrl in KNOWN_EXT) byUrl else byName
+        }
         val isImage get() = ext in setOf("png","jpg","jpeg","gif","webp","bmp")
         val isVideo get() = ext in setOf("mp4","mov","webm","mkv")
         val isAudio get() = ext in setOf("mp3","wav","m4a","aac","ogg","flac")
         val isText get() = isMd || ext in setOf("txt","json","csv","log","xml","html","kt","java","py","js","ts","sh","yml","yaml","toml","ini")
+        // s220:未知/无扩展名也先取正文摘录,身份丢了不等于内容看不见
+        val mayBeText get() = isText || ext.isEmpty() ||
+            ext !in setOf("png","jpg","jpeg","gif","webp","bmp","mp4","mov","webm","mkv",
+                "mp3","wav","m4a","aac","ogg","flac","pdf","zip","docx","xlsx","pptx","apk","jar")
         val stem: String get() = name.lowercase().substringBeforeLast('.')
             .replace(Regex("^(markdown|md|pdf|docx?|xlsx?|pptx?|zip)[._-]"), "")
         // s192:网页卡名常无扩展名(只标MD类型),认名字/地址/大小行里的类型
         val isMd: Boolean get() {
             val n = name.lowercase(); val u = url.lowercase().substringBefore('?')
-            return n.endsWith(".md") || n.endsWith(".markdown") ||
+            return kind == "md" || n.endsWith(".md") || n.endsWith(".markdown") ||
                 u.endsWith(".md") || u.endsWith(".markdown") ||
                 Regex("(^|[^a-z])md([^a-z]|$)").containsMatchIn(size.lowercase())
+        }
+        companion object {
+            val KNOWN_EXT = setOf("md","markdown","pdf","doc","docx","xls","xlsx","ppt","pptx",
+                "txt","csv","json","zip","mp4","mov","webm","mkv","mp3","wav","m4a","aac",
+                "ogg","flac","png","jpg","jpeg","gif","webp","bmp","apk","jar","log","xml",
+                "html","kt","java","py","js","ts","sh","yml","yaml","toml","ini")
+            fun isHashy(n: String): Boolean {
+                val s = n.substringBeforeLast('.').replace("-", "").replace("_", "")
+                return s.length >= 16 && s.all { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' }
+            }
         }
     }
 
@@ -136,7 +168,8 @@ class ChatStreamView(ctx: Context) : FrameLayout(ctx) {
                 val o = arr.optJSONObject(i) ?: continue
                 val url = o.optString("url"); if (url.isEmpty()) continue
                 files.add(WebFile(o.optString("name").ifEmpty { "download" },
-                    url, o.optString("size"), o.optString("thumb")))
+                    url, o.optString("size"), o.optString("thumb"),
+                    o.optString("kind").lowercase()))
             }
         } catch (ignored: Exception) {}
         if (files.isEmpty()) return
@@ -161,7 +194,7 @@ class ChatStreamView(ctx: Context) : FrameLayout(ctx) {
         e.files.removeAllViews()
         e.files.visibility = VISIBLE
         for (f in files) {
-            val ext = f.name.substringAfterLast('.', "").uppercase()
+            val ext = f.ext.uppercase()
             val card = LinearLayout(context).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
@@ -183,15 +216,17 @@ class ChatStreamView(ctx: Context) : FrameLayout(ctx) {
                 IslandColors.GRAY_BTN_DIM, IslandColors.TEXT, iconDp = 22)
             shareBtn.setOnClickListener { onShare(f) }
             val col = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
-            col.addView(TextView(context).apply {
+            val nameView = TextView(context).apply {
                 text = f.name; textSize = 16f; setTextColor(IslandColors.TEXT)
                 maxLines = 1; ellipsize = android.text.TextUtils.TruncateAt.MIDDLE
-            })
-            col.addView(TextView(context).apply {
+            }
+            col.addView(nameView)
+            val subView = TextView(context).apply {
                 text = listOf(ext, f.size, "点按预览 · 下载钮下载")
                     .filter { it.isNotEmpty() }.joinToString(" · ")
                 textSize = 13f; setTextColor(IslandColors.TEXT_SEC); maxLines = 1
-            })
+            }
+            col.addView(subView)
             // s209 卡面见内容:左56dp缩略图(真图/海报),无图类型字占位
             val thumbBox = FrameLayout(context).apply {
                 background = roundedBg(IslandColors.GRAY_BTN_DIM, dp(12).toFloat())
@@ -219,8 +254,8 @@ class ChatStreamView(ctx: Context) : FrameLayout(ctx) {
                     }
                 }
             }
-            // s209 文本类卡内正文摘录3行,不用点开就知道长什么样
-            if (f.isText && onSnippet != null) {
+            // s209 文本类卡内正文摘录3行;s220未知类型也取,身份丢了内容还在
+            if (f.mayBeText && onSnippet != null) {
                 val snip = TextView(context).apply {
                     textSize = 12.5f; setTextColor(IslandColors.TEXT_SEC)
                     maxLines = 3; ellipsize = android.text.TextUtils.TruncateAt.END
@@ -228,9 +263,22 @@ class ChatStreamView(ctx: Context) : FrameLayout(ctx) {
                 }
                 col.addView(snip)
                 onSnippet.invoke(f) { t ->
-                    if (!t.isNullOrBlank()) post {
+                    if (!t.isNullOrBlank() && isReadableText(t)) post {
                         snip.text = t.replace(Regex("\\s+"), " ").trim().take(240)
                         snip.visibility = VISIBLE
+                        // s220:正文首行是Markdown标题就回填真名+MD类型字
+                        val head = t.lineSequence().map { it.trim() }
+                            .firstOrNull { it.isNotEmpty() } ?: ""
+                        if (head.startsWith("#")) {
+                            val title = head.trimStart('#').trim().take(60)
+                            if (title.isNotEmpty() && (f.nameWasHash || f.name == "文件" ||
+                                    f.name.startsWith("文件."))) {
+                                nameView.text = title + ".md"
+                                thumbLabel.text = "MD"
+                                subView.text = listOf("MD", f.size, "点按预览 · 下载钮下载")
+                                    .filter { it.isNotEmpty() }.joinToString(" · ")
+                            }
+                        }
                     }
                 }
             }
