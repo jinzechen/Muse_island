@@ -60,6 +60,8 @@ class IslandEdgeGlowView(ctx: Context) : View(ctx), FrameClock.Ticker {
 
     /** 圈选时降幅不消失：振幅减半，基线不降，通话没断还看得见。 */
     var amplitudeScale = 1f
+    /** 后台光圈只响应助手说话（远端/TTS），用户说话不跳。 */
+    var assistantOnly = false
 
     private val shaderPaint = Paint()
     private val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
@@ -89,7 +91,9 @@ class IslandEdgeGlowView(ctx: Context) : View(ctx), FrameClock.Ticker {
     } catch (e: Exception) { false }
 
     override fun onFrame(nowMs: Long, dtMs: Long): Boolean {
-        val level = max(AudioLevels.micShown(), AudioLevels.remoteShown())
+        val micL = if (assistantOnly) 0f else AudioLevels.micShown()
+        val tts = if (assistantOnly && VoiceSession.speaking) 0.55f else 0f
+        val level = max(max(micL, AudioLevels.remoteShown()), tts)
         // 相位主要被声音推着走；连着但安静时极慢漂（流光还在），没样本停住
         if (AudioLevels.fresh()) phase += dtMs / 1000f * (0.05f + level * 0.9f) * amplitudeScale
         invalidate()
@@ -132,7 +136,9 @@ class IslandEdgeGlowView(ctx: Context) : View(ctx), FrameClock.Ticker {
 
     private fun signal(): Signal {
         val fresh = AudioLevels.fresh()
-        val mic = AudioLevels.micShown(); val remote = AudioLevels.remoteShown()
+        val mic = if (assistantOnly) 0f else AudioLevels.micShown()
+        val remote = max(AudioLevels.remoteShown(),
+            if (assistantOnly && VoiceSession.speaking) 0.55f else 0f)
         val level = (max(mic, remote) * amplitudeScale).coerceIn(0f, 1f)
         // 助手说话时暖白芯更亮、你说话时偏强调黄：明暗和温度分，不换色相
         val warmth = if (mic + remote <= 0.001f) 0.4f else remote / (mic + remote)

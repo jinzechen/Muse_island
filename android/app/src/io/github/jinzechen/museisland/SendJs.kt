@@ -86,6 +86,11 @@ window.__miFindComposer=function(){
   if(/search|搜索|查找/.test(hint))continue;
   var r=e.getBoundingClientRect();
   if(r.width<=40||r.height<=12)continue;                            // 藏着的框当不存在,绝不直注
+  // 整页大 editable 祖先不算输入框：真机认到高 4486 的整段对话 DIV，
+  // 整段对话被当草稿、发送每几秒撞墙、文件发不出去。真输入框高不过
+  // 屏高 45%，且在下半屏。
+  if(r.height>Math.min(320,innerHeight*0.45))continue;
+  if(r.bottom<innerHeight*0.35)continue;
   if(!window.__miVis(e))continue;
   var score=0;
   if(/composer|message|prompt|chat-input|input-box/.test(hint))score+=100;

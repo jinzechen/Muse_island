@@ -358,13 +358,8 @@ class VoiceSession(context: Context) {
         if (IslandState.inCallNow) return   // 最后一道闸：通话中谁调进来都不碰模式和焦点
         try {
             val am = ctx.getSystemService(Context.AUDIO_SERVICE) as AudioManager
-            val max = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
-            val cur = am.getStreamVolume(AudioManager.STREAM_MUSIC)
-            val want = Math.max(cur, (max * 0.7f).toInt())
-            if (cur < want) am.setStreamVolume(AudioManager.STREAM_MUSIC, want, 0)
-            // also raise assistant stream as belt-and-braces (was 0 = root cause)
-            try { am.setStreamVolume(11, Math.max(am.getStreamVolume(11), 12), 0) } catch (ignored: Exception) {}
-            am.mode = AudioManager.MODE_NORMAL // 扬声器/媒体声道，不占电话声道
+            // 音量值和音频模式都归系统（上游 v38 定：别改系统音量设置），
+            // 这里只申请音频焦点，不 setStreamVolume、不切 mode
             val attrs = AudioAttributes.Builder()
                     .setUsage(AudioAttributes.USAGE_ASSISTANT)
                     .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build()
@@ -372,7 +367,8 @@ class VoiceSession(context: Context) {
                     .setAudioAttributes(attrs).setWillPauseWhenDucked(false).build()
             val fr = am.requestAudioFocus(focusReq!!)
             Log.i(TAG, "speaker-media musicVol=" + am.getStreamVolume(AudioManager.STREAM_MUSIC)
-                    + "/" + max + " assistantVol=" + am.getStreamVolume(11)
+                    + "/" + am.getStreamMaxVolume(AudioManager.STREAM_MUSIC) +
+                    " assistantVol=" + am.getStreamVolume(11)
                     + " mode=" + am.mode + " speakerOn=" + am.isSpeakerphoneOn
                     + " focus=" + fr + " btSco=" + am.isBluetoothScoOn
                     + " wired=" + am.isWiredHeadsetOn)

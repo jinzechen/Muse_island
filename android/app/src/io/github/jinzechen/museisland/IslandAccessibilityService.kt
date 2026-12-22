@@ -24,6 +24,7 @@ class IslandAccessibilityService : AccessibilityService() {
     private var lastKey = ""
     private var officialSync: OfficialSync? = null
     private var overlay: IslandOverlay? = null
+    private var bgGlow: BackgroundGlow? = null
     // 扫树专用后台线程：AccessibilityNodeInfo 的每一步都是 IPC，
     // 绝不许再回到主线程。单线程天然串行，重复事件靠 pendingPkg 合并。
     private val scanIo = java.util.concurrent.Executors.newSingleThreadExecutor { r ->
@@ -50,6 +51,7 @@ class IslandAccessibilityService : AccessibilityService() {
         overlay = IslandOverlay(this)
         IslandState.officialListener = Runnable { overlay?.show(); overlay?.update() }
         overlay?.show()
+        bgGlow = BackgroundGlow(this).also { it.start() }
         KeepAlive.startGuard(this, ShellService.ACTION_START)
         // 控件树/送达诊断探针的触发口（TreeDiag），只记计数和标签
         TreeDiag.logEnv(this, "a11y-connected")
@@ -137,6 +139,7 @@ class IslandAccessibilityService : AccessibilityService() {
 
     override fun onUnbind(intent: Intent?): Boolean {
         officialSync?.stop()
+        bgGlow?.stop(); bgGlow = null
         overlay?.hide()
         IslandState.officialListener = null
         return super.onUnbind(intent)

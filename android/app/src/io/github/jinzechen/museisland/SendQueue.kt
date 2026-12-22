@@ -394,6 +394,19 @@ object SendQueue {
         val wire = "我亲手选了一个文件给你：「" + name + "」（" +
             FilePolicy.humanBytes(data.size.toLong()) + "，" + outMime + "）。" +
             (if (note.isNotEmpty()) note else "") + "你看看它是什么、有什么值得注意的。"
+        // 同一文件去重：已在队列/发送中就不再进第二条（同图两条交替
+        // 重试、气泡跳，修好还会发两遍）。按内容哈希认，不按名字。
+        val dataHash = sha256(data)
+        synchronized(lock) {
+            val dup = entries.firstOrNull {
+                it.attachHash == dataHash && dataHash.isNotEmpty() &&
+                    (it.state == State.QUEUED || it.state == State.SENDING)
+            }
+            if (dup != null) {
+                RunLog.i("上传", "同一文件已在队列,不重复进队 | act=" + dup.id)
+                return "这个文件已经在发送队列里了，我没重复发。"
+            }
+        }
         val b = synchronized(lock) {
             val e = newEntry(Source.FILE, "文件「" + name + "」· " +
                 FilePolicy.humanBytes(data.size.toLong()), wire, "", 0L)

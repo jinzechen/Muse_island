@@ -150,52 +150,62 @@ class SinglePageGuard {
 }
 
 /**
- * 边缘手势（网页态的返回/收起，文字出口已经删了）。
+ * 边缘手势（网页态的返回，上游私人版 v29-v36 真机定数同步）。
  *
- * 探针量到的是：这台机器跑 HyperOS 自己的全屏手势，
- * AOSP 的 exclusion 大概率没人认，左右边缘归小米 FSG 在输入层先截。
- * FSG 具体吃多宽只读查不到、得真机滑，所以形状按保守值写：左右各留
- * [SYSTEM_DP] 给系统，助手的手势只认 [SYSTEM_DP] 到 [BAND_OUTER_DP]
- * 这条带起手的。真机探针量出真数，只改这里的常量，别处不许抄数字。
+ * 旧数留 24dp 给系统全面屏手势、认 24~56dp 起手，真机探针推翻了它：
+ * 起手多在离边 2~11dp，带在手指右边；带里那段恰好是网页内容区，
+ * 横向滚动从那儿起手会被抢走返回。现在判定带贴边 0~72dp，
+ * 原生点击带只守中段（见 AssistantSession），上下图标区让行给网页。
  *
- * 方向映射按使用者的手感定了：按 HyperOS
- * 原生逻辑来，左边缘往里滑是返回，右边缘往里滑也是返回，两边往里
- * 都是回长按页，不用为助手另学一套。收起成岛不抢返回这条手势——
- * 点面板外面，或者从通话坞上滑（PanelLayout 的 onSwipeUp）。
+ * 判定三态，不跟网页横向滚动打架靠三件事叠：起手区先分家、方向早判
+ * 纵向明显占优立刻放行整串、朝里 16dp 就接管赶在系统手势抢走前。
+ * 误退收窄：接管要横向压过纵向，斜滑/纵滑整串放行，不再整串盯着
+ * 等够横向分量。苹果 HIG gestures.md › Best practices：不与系统
+ * UI 手势冲突、tap 仍是激活控件。
  */
 object EdgeGestures {
-    const val SYSTEM_DP = 24f        // 贴边这条留给 HyperOS FSG，助手不抢
-    const val BAND_OUTER_DP = 56f    // 起手带外沿：24~56dp 起手才算助手的
-    const val TRIGGER_DP = 48f       // 横向位移过这个数才判定
-    const val AXIS_RATIO = 2f        // 横向分量要压过纵向两倍，斜滑不误判
+    const val EDGE_DP = 72f          // 离边这么宽起手都算判定带
+    const val SLOP_DP = 6f           // 位移过这个数开始判方向
+    const val CLAIM_DP = 16f         // 朝里横移过这个数就接管
+    const val AXIS_RATIO = 1.15f     // 横向压过纵向这么多才算横滑
     const val PROBE_DP = 72f         // 探针日志只记离边这个范围内的起手
 
-    enum class Swipe { LEFT_IN, RIGHT_IN, TOP_IN, BOTTOM_IN }   // 左边缘往里 / 右边缘往里
+    enum class Swipe { LEFT_IN, RIGHT_IN, TOP_IN, BOTTOM_IN }
     enum class Action { BACK_TO_PANEL, COLLAPSE }
+    enum class Verdict { PENDING, CLAIM, REJECT }
 
-    // 用户定版：HyperOS 原生逻辑，两边往里都是返回。COLLAPSE 不再由
-    // 边缘手势触发，枚举留着是因为返回键/坞上滑那条路还用得上语义
     var LEFT_IN: Action = Action.BACK_TO_PANEL
     var RIGHT_IN: Action = Action.BACK_TO_PANEL
 
     fun actionOf(s: Swipe): Action = if (s == Swipe.LEFT_IN) LEFT_IN else RIGHT_IN
 
-    /** 起手在不在助手的带里。null = 不是助手的手势，触摸整串归网页。 */
+    /** 起手在不在判定带里。null = 不是助手的手势，触摸整串归网页。 */
     fun bandOf(startXDp: Float, widthDp: Float): Swipe? = when {
-        startXDp >= SYSTEM_DP && startXDp <= BAND_OUTER_DP -> Swipe.LEFT_IN
-        startXDp >= widthDp - BAND_OUTER_DP && startXDp <= widthDp - SYSTEM_DP ->
-            Swipe.RIGHT_IN
+        startXDp >= 0f && startXDp <= EDGE_DP -> Swipe.LEFT_IN
+        startXDp >= widthDp - EDGE_DP && startXDp <= widthDp -> Swipe.RIGHT_IN
         else -> null
     }
 
-    /** 位移够不够判成立：方向要朝里、够远、够横。 */
-    fun triggered(s: Swipe, dxDp: Float, dyDp: Float): Boolean {
+    /** 三态判定。REJECT 之后调用方整串放行，网页滚动不受影响。 */
+    fun judge(s: Swipe, dxDp: Float, dyDp: Float): Verdict {
         if (s == Swipe.TOP_IN || s == Swipe.BOTTOM_IN) {
             val inward = if (s == Swipe.TOP_IN) dyDp else -dyDp
-            return inward >= TRIGGER_DP && kotlin.math.abs(dyDp) >= AXIS_RATIO * kotlin.math.abs(dxDp)
+            val ax = kotlin.math.abs(dxDp); val ay = kotlin.math.abs(dyDp)
+            if (maxOf(ax, ay) < SLOP_DP) return Verdict.PENDING
+            if (inward < 0f) return Verdict.REJECT
+            if (ax > ay * 1.8f && ax > 20f) return Verdict.REJECT
+            if (inward >= CLAIM_DP && ay >= AXIS_RATIO * ax) return Verdict.CLAIM
+            if (inward >= 40f && ay > ax) return Verdict.CLAIM
+            return if (inward >= CLAIM_DP * 3) Verdict.REJECT else Verdict.PENDING
         }
         val inward = if (s == Swipe.LEFT_IN) dxDp else -dxDp
-        return inward >= TRIGGER_DP && kotlin.math.abs(dxDp) >= AXIS_RATIO * kotlin.math.abs(dyDp)
+        val ax = kotlin.math.abs(dxDp); val ay = kotlin.math.abs(dyDp)
+        if (maxOf(ax, ay) < SLOP_DP) return Verdict.PENDING
+        if (inward < 0f) return Verdict.REJECT          // 朝外滑，不是返回
+        if (ay > ax * 1.8f && ay > 20f) return Verdict.REJECT // 纵向明显占优才放行
+        if (inward >= CLAIM_DP && ax >= AXIS_RATIO * ay) return Verdict.CLAIM
+        if (inward >= 40f && ax > ay) return Verdict.CLAIM // 滑够远横向占优也认
+        return if (inward >= CLAIM_DP * 3) Verdict.REJECT else Verdict.PENDING
     }
 }
 

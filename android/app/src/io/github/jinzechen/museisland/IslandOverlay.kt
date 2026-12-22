@@ -68,10 +68,11 @@ class IslandOverlay(private val svc: AccessibilityService) {
             main.post {
                 tempHiddenNow = hidden
                 if (hidden) widthAnim?.cancel()
-                textTouchView?.visibility = if (hidden) View.INVISIBLE else View.VISIBLE
-                pill?.visibility = if (hidden) View.INVISIBLE else View.VISIBLE
+                val vis = if (hidden || landscapeHidden) View.INVISIBLE else View.VISIBLE
+                textTouchView?.visibility = vis
+                pill?.visibility = vis
                 touchView?.let { tv ->
-                    tv.visibility = if (hidden) View.INVISIBLE else View.VISIBLE
+                    tv.visibility = vis
                     touchParams?.let { tp ->
                         tp.flags = if (hidden) tp.flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
                             else tp.flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE.inv()
@@ -85,6 +86,66 @@ class IslandOverlay(private val svc: AccessibilityService) {
             main.post { if (present) expanded = false; update() }
         }
     }
+
+    // 横屏岛隐身、回竖屏复位居中（上游 v35：退出横屏岛曾卡左边缘没回
+    // 挖孔边）。竖屏冻结布局一像素不动，只压显示权；横屏不挡视频。
+    // 苹果 HIG live-activities.md › Support limited width presentations：
+    // 横屏岛空间受限时收起呈现；layout.md › Adaptability：旋转后
+    // 体验保持熟悉、尊重安全区。
+    private var landscapeHidden = false
+    private val orientTick = object : Runnable {
+        override fun run() { applyOrientation(); main.postDelayed(this, 800) }
+    }
+    private fun applyOrientation() {
+        if (!shown || pill == null) return
+        val dm = svc.resources.displayMetrics
+        val landscape = dm.widthPixels > dm.heightPixels
+        if (landscape == landscapeHidden) return
+        landscapeHidden = landscape
+        if (landscape) {
+            widthAnim?.cancel()
+            pill?.visibility = View.INVISIBLE
+            textTouchView?.visibility = View.INVISIBLE
+            touchView?.let { tv ->
+                tv.visibility = View.INVISIBLE
+                touchParams?.let { tp ->
+                    tp.flags = tp.flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+                    try { wm?.updateViewLayout(tv, tp) } catch (ignored: Exception) {}
+                }
+            }
+            RunLog.i("岛", "横屏岛隐身 | 屏=" + dm.widthPixels + "x" + dm.heightPixels)
+        } else {
+            // 回竖屏：重算挖孔中心复位，不许卡左边缘
+            var cutCx = dm.widthPixels / 2
+            try {
+                if (android.os.Build.VERSION.SDK_INT >= 30) {
+                    val r = wm?.currentWindowMetrics?.windowInsets?.displayCutout?.boundingRectTop
+                    if (r != null && r.width() > 0) cutCx = r.centerX()
+                }
+            } catch (ignored: Exception) {}
+            cutCxStored = cutCx
+            val x = cutCx - dm.widthPixels / 2
+            winParams?.let { wp ->
+                wp.x = x; wp.y = 0
+                pill?.let { try { wm?.updateViewLayout(it, wp) } catch (ignored: Exception) {} }
+            }
+            touchParams?.let { tp ->
+                tp.x = x; tp.y = 0
+                if (!tempHiddenNow)
+                    tp.flags = tp.flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE.inv()
+                touchView?.let { try { wm?.updateViewLayout(it, tp) } catch (ignored: Exception) {} }
+            }
+            if (!tempHiddenNow) {
+                pill?.visibility = View.VISIBLE
+                touchView?.visibility = View.VISIBLE
+                textTouchView?.visibility = View.VISIBLE
+            }
+            RunLog.i("岛", "回竖屏岛复位居中 | 挖孔中心=" + cutCx + " x=" + x)
+            update()
+        }
+    }
+
+    init { main.postDelayed(orientTick, 800) }
 
     private fun dp(v: Int): Int =
         (v * svc.resources.displayMetrics.density).toInt()
@@ -300,7 +361,7 @@ class IslandOverlay(private val svc: AccessibilityService) {
         val ttv = textTouchView ?: return
         val ttp = textTouchParams ?: return
         val lv = label ?: return
-        if (tempHiddenNow || !shown) { ttv.visibility = View.INVISIBLE; return }
+        if (tempHiddenNow || landscapeHidden || !shown) { ttv.visibility = View.INVISIBLE; return }
         if (lv.width <= 0 || lv.height <= 0) return
         val loc = IntArray(2); lv.getLocationOnScreen(loc)
         val w = minOf(dp(150), lv.width + dp(16))
@@ -478,6 +539,8 @@ class IslandOverlay(private val svc: AccessibilityService) {
         } catch (e: Exception) { Log.w(TAG, "open app", e) }
     }
     fun hide() {
+        main.removeCallbacks(orientTick)
+        landscapeHidden = false
         IslandGate.unregister(gateImpl)
         main.post {
             val windowManager = wm

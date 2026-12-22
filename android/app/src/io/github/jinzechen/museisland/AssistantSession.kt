@@ -117,9 +117,7 @@ class AssistantSession(ctx: Context) : VoiceInteractionSession(ctx) {
         SendQueue.init(ctx)
         try {
             val w = window?.window
-            // 音量键钉媒体声道：模式被 Chromium 顶回通话态的那几秒里，
-            // 按音量键也不该弹出通话声道的小电话
-            w?.setVolumeControlStream(android.media.AudioManager.STREAM_MUSIC)
+            // 音量键归系统，不钉声道、不拦键（上游 v38 定：别改系统音量设置）
             w?.setBackgroundDrawable(android.graphics.drawable.ColorDrawable(0))
             w?.setDimAmount(0f)
             w?.attributes = w.attributes?.apply { windowAnimations = 0 }
@@ -222,20 +220,28 @@ class AssistantSession(ctx: Context) : VoiceInteractionSession(ctx) {
         val backdrop = WebBackdropView(ctx).apply { visibility = View.INVISIBLE }
         webBackdrop = backdrop
         root.addView(backdrop, FrameLayout.LayoutParams(-1, -1))
-        val stripW = dp(32)
+        // 左右带 56dp 贴边、只守中段：全高带会把网页上下图标全吃了，
+        // 点按整串被吞。上下图标区（顶 180/底 240dp）不进带，点按直达
+        // 网页；中段贴边滑原生快认，带内短点按转发网页（onEdgeTap）。
+        val stripW = dp(56)
         val onEdgeClaim = {
             if (Surface.current == SurfaceState.WEB)
                 Surface.go(SurfaceState.PANEL, "原生边缘带朝里滑")
         }
-        val el = WebEdgeStripView(ctx, EdgeGestures.Swipe.LEFT_IN, onEdgeClaim)
+        val onEdgeTap: (Float, Float) -> Unit = { x, y ->
+            if (Surface.current == SurfaceState.WEB) WebCapsule.get(ctx).tapAt(x, y)
+        }
+        val el = WebEdgeStripView(ctx, EdgeGestures.Swipe.LEFT_IN, onEdgeClaim, onEdgeTap)
             .apply { visibility = View.INVISIBLE }
-        val er = WebEdgeStripView(ctx, EdgeGestures.Swipe.RIGHT_IN, onEdgeClaim)
+        val er = WebEdgeStripView(ctx, EdgeGestures.Swipe.RIGHT_IN, onEdgeClaim, onEdgeTap)
             .apply { visibility = View.INVISIBLE }
         webEdgeLeft = el; webEdgeRight = er
         root.addView(el, FrameLayout.LayoutParams(stripW, -1).apply {
-            gravity = android.view.Gravity.START; leftMargin = dp(24) })
+            gravity = android.view.Gravity.START
+            topMargin = dp(180); bottomMargin = dp(240) })
         root.addView(er, FrameLayout.LayoutParams(stripW, -1).apply {
-            gravity = android.view.Gravity.END; rightMargin = dp(24) })
+            gravity = android.view.Gravity.END
+            topMargin = dp(180); bottomMargin = dp(240) })
         val et = WebEdgeStripView(ctx, EdgeGestures.Swipe.TOP_IN, onEdgeClaim)
             .apply { visibility = View.INVISIBLE }
         val eb = WebEdgeStripView(ctx, EdgeGestures.Swipe.BOTTOM_IN, onEdgeClaim)
@@ -254,6 +260,23 @@ class AssistantSession(ctx: Context) : VoiceInteractionSession(ctx) {
         }
         webEnergy = we
         root.addView(we)
+        // 会话窗左右带设系统手势排除区（分段 <=180dp，AOSP 上限 200），
+        // 求系统把边缘起手让给助手；不认也不亏，带宽+网页判定兜底
+        try {
+            if (Build.VERSION.SDK_INT >= 29) {
+                root.post {
+                    val seg = dp(180); val rects = mutableListOf<Rect>()
+                    var y0 = 0
+                    while (y0 < root.height) {
+                        val y1 = minOf(root.height, y0 + seg)
+                        rects.add(Rect(0, y0, stripW, y1))
+                        rects.add(Rect(root.width - stripW, y0, root.width, y1))
+                        y0 = y1
+                    }
+                    root.systemGestureExclusionRects = rects
+                }
+            }
+        } catch (ignored: Exception) {}
         root.addView(g, FrameLayout.LayoutParams(
             FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
         registerPickerHook()
@@ -326,8 +349,8 @@ class AssistantSession(ctx: Context) : VoiceInteractionSession(ctx) {
                 dock?.let { region.set(it.boundsInParent()) }
                 webEdgeLeft?.let { region.union(android.graphics.Rect(it.left, it.top, it.right, it.bottom)) }
                 webEdgeRight?.let { region.union(android.graphics.Rect(it.left, it.top, it.right, it.bottom)) }
-                webEdgeTop?.let { region.union(android.graphics.Rect(it.left, it.top, it.right, it.bottom)) }
-                webEdgeBottom?.let { region.union(android.graphics.Rect(it.left, it.top, it.right, it.bottom)) }
+                // 上下带不进触摸区：上带压网页顶栏、下带压底部导航，
+                // 点按会被吃；竖向退出靠网页判定（底部边缘上滑）
             } else if (Surface.current != SurfaceState.PANEL) {
                 // 岛/日志/选择器：会话已经让开，触摸区空着
             } else {
@@ -487,8 +510,8 @@ class AssistantSession(ctx: Context) : VoiceInteractionSession(ctx) {
                         webEnergy?.visibility = View.VISIBLE
                         webEdgeLeft?.visibility = View.VISIBLE
                         webEdgeRight?.visibility = View.VISIBLE
-                        webEdgeTop?.visibility = View.VISIBLE
-                        webEdgeBottom?.visibility = View.VISIBLE   // 通话中看网页,能量条亮着跟真电平走
+                        webEdgeTop?.visibility = View.INVISIBLE // 下滑退出不用，上带不吃触摸
+                        webEdgeBottom?.visibility = View.INVISIBLE // 下带压底部导航，撤掉
                         IslandGate.setPagePresent(true, "网页态岛留常态:" + why)
                         IslandGate.setTempHidden(false, "网页态:" + why)
                         val wc = WebCapsule.get(context)

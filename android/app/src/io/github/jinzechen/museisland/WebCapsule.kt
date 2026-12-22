@@ -137,24 +137,11 @@ class WebCapsule private constructor(c: Context) {
                         }
                     }
                 })
-                // 网页卡露脸时焦点在这个悬浮窗上，volumeControlStream 管不到
-                // WindowManager 的窗，音量键在这里直接钉媒体声道
+                // 音量键归系统（上游 v38 定：别改系统音量设置）：一个键都
+                // 不吃、不调任何一路，音量条和实际音量由系统自己同步。
+                // 苹果 HIG playing-audio.md：系统音量统管最终输出。
                 wv.setOnKeyListener { _, keyCode, ev ->
-                    if (keyCode == android.view.KeyEvent.KEYCODE_VOLUME_UP ||
-                        keyCode == android.view.KeyEvent.KEYCODE_VOLUME_DOWN) {
-                        if (ev.action == android.view.KeyEvent.ACTION_DOWN) {
-                            try {
-                                val am = ctx.getSystemService(Context.AUDIO_SERVICE)
-                                    as android.media.AudioManager
-                                am.adjustStreamVolume(android.media.AudioManager.STREAM_MUSIC,
-                                    if (keyCode == android.view.KeyEvent.KEYCODE_VOLUME_UP)
-                                        android.media.AudioManager.ADJUST_RAISE
-                                    else android.media.AudioManager.ADJUST_LOWER,
-                                    android.media.AudioManager.FLAG_SHOW_UI)
-                            } catch (ignored: Exception) {}
-                        }
-                        true
-                    } else if (keyCode == android.view.KeyEvent.KEYCODE_BACK && borrowed) {
+                    if (keyCode == android.view.KeyEvent.KEYCODE_BACK && borrowed) {
                         // 网页悬浮窗拿着焦点，返回键到不了会话。文字出口删了，
                         // 返回和边缘手势是回长按页的两条路
                         if (ev.action == android.view.KeyEvent.ACTION_UP) {
@@ -318,8 +305,33 @@ class WebCapsule private constructor(c: Context) {
         else -> "模式" + m
     }
 
+    private var lastReleaseAt = 0L
+    /** 通话外放开声道（上游 v38）：不在通话、没拨号意图、系统没真
+     *  电话时，把通信模式/扬声器路由还给系统，不碰任何一路音量值。
+     *  不放的话在别的软件里按音量调的是通话音量、扬声器音量动不了。 */
+    private fun releaseAudioChannel() {
+        val now = System.currentTimeMillis()
+        if (now - lastReleaseAt < 2000) return
+        lastReleaseAt = now
+        try {
+            val tm = ctx.getSystemService(Context.TELECOM_SERVICE) as? android.telecom.TelecomManager
+            if (tm?.isInCall == true) return
+            val am = ctx.getSystemService(Context.AUDIO_SERVICE) as android.media.AudioManager
+            if (am.mode != android.media.AudioManager.MODE_IN_COMMUNICATION) return
+            if (android.os.Build.VERSION.SDK_INT >= 31) {
+                try { am.clearCommunicationDevice() } catch (ignored: Exception) {}
+            }
+            @Suppress("DEPRECATION") am.isSpeakerphoneOn = false
+            am.mode = android.media.AudioManager.MODE_NORMAL
+            RunLog.i("通话", "通话外已放开通信声道，音量键归系统媒体路")
+        } catch (e: Exception) { Log.w(TAG, "release audio", e) }
+    }
+
     private fun maintainAudioMode() {
-        if (!IslandState.inCallNow) return // 别人的通话别去抢路由(09:26官方App通话时每900ms刷setCommunicationDevice实证)
+        if (!IslandState.inCallNow) {
+            if (!IslandPhase.callIntent) releaseAudioChannel()
+            return
+        }
         val now = System.currentTimeMillis()
         try {
             val am = ctx.getSystemService(Context.AUDIO_SERVICE) as android.media.AudioManager
@@ -340,22 +352,7 @@ class WebCapsule private constructor(c: Context) {
                         am.setCommunicationDevice(dev)
                 }
             }
-            if (inCallSince == 0L || now - inCallSince < 4000) return   // 建立期不碰模式
-            if (mode != android.media.AudioManager.MODE_IN_COMMUNICATION) return
-            val cooldown = if (modeFlipCount >= 5) 20000L else 4000L
-            if (now - lastModeFlipAt < cooldown) return
-            lastModeFlipAt = now; modeFlipCount++
-            am.mode = android.media.AudioManager.MODE_NORMAL
-            lastModeSeen = am.mode
-            RunLog.i("通话", "把音频模式切回媒体（这通第 " + modeFlipCount + " 次" +
-                (if (modeFlipCount > 1) "，Chromium 又顶回通话态了" else "") +
-                "）| 切后=" + modeName(am.mode) +
-                " 媒体音量=" + am.getStreamVolume(android.media.AudioManager.STREAM_MUSIC) +
-                "/" + am.getStreamMaxVolume(android.media.AudioManager.STREAM_MUSIC) +
-                " 通话音量=" + am.getStreamVolume(android.media.AudioManager.STREAM_VOICE_CALL))
-            if (modeFlipCount == 5)
-                RunLog.w("通话", "这通已经切了 5 次模式，Chromium 一直往回顶。" +
-                    "我把再切的间隔拉到 20 秒，免得模式来回跳把声音抖坏；音量键有 volumeControlStream 兜着")
+            // 不再切音频模式：模式归系统，音量键与系统同步
         } catch (e: Exception) { Log.w(TAG, "audio mode", e) }
     }
 
@@ -846,7 +843,7 @@ class WebCapsule private constructor(c: Context) {
         // 最多认 200dp 高，所以只盖中段，整条设了反而整条被忽略
         try {
             if (android.os.Build.VERSION.SDK_INT >= 29) {
-                val band = (EdgeGestures.BAND_OUTER_DP * dm.density).toInt()
+                val band = (EdgeGestures.EDGE_DP * dm.density).toInt()
                 val half = (100 * dm.density).toInt()
                 val mid = h / 2
                 wv.systemGestureExclusionRects = listOf(
@@ -869,66 +866,85 @@ class WebCapsule private constructor(c: Context) {
      * CANCEL 是到了又被抢走，什么都没有就是输入层吃掉了）。
      */
     private fun installEdgeGestures(wv: WebView) {
-        var band: EdgeGestures.Swipe? = null
-        var downX = 0f; var downY = 0f
-        var taken = false
+        // 上游 v30-v32 真机定因：只守边缘带时从屏幕中间滑退不出；
+        // 全屏横滑认（长距离+横向占优，防误伤横向滚动），上滑只认
+        // 最底部边缘（误退收窄：底部区太宽时正常上滑看内容会误退），
+        // 下滑退出不用，边缘带保留快认。判定成立才给网页补 CANCEL，
+        // 判定前触摸原样归网页，点按和纵向滚动不受影响。
+        var downX = 0f; var downY = 0f; var downAt = 0L
+        var state = 0   // 0=待判 1=已接管 2=已放行整串
         var sendingCancel = false
         wv.setOnTouchListener { _, e ->
             if (!borrowed || sendingCancel) return@setOnTouchListener false
-            val dm = ctx.resources.displayMetrics
-            val d = dm.density
-            val xDp = e.rawX / d; val widthDp = dm.widthPixels / d
-            fun nearEdge() = xDp <= EdgeGestures.PROBE_DP || xDp >= widthDp - EdgeGestures.PROBE_DP
+            val d = ctx.resources.displayMetrics.density
+            val xDp = e.rawX / d; val yDp = e.rawY / d
+            val widthDp = (if (cardW > 0) cardW else ctx.resources.displayMetrics.widthPixels) / d
+            val topDp = 92f; val hDp = (if (cardH > 0) cardH else 0) / d
+            fun claim(why: String, dx: Float, dy: Float): Boolean {
+                state = 1
+                sendingCancel = true
+                try {
+                    val c = android.view.MotionEvent.obtain(e)
+                    c.action = android.view.MotionEvent.ACTION_CANCEL
+                    wv.dispatchTouchEvent(c); c.recycle()
+                } catch (ignored: Exception) {}
+                sendingCancel = false
+                RunLog.i("按钮", "网页滑退出成立 " + why + " 起手=(" +
+                    (downX / d).toInt() + "," + (downY / d).toInt() + ")dp 位移=(" +
+                    dx.toInt() + "," + dy.toInt() + ")dp → 回长按页")
+                onWebGesture?.invoke(EdgeGestures.Action.BACK_TO_PANEL)
+                return true
+            }
+            fun judgeAll(dx: Float, dy: Float): String? {
+                val ax = kotlin.math.abs(dx); val ay = kotlin.math.abs(dy)
+                val sx = downX / d; val sy = downY / d
+                // 边缘带快认：离左右边 72dp 内，朝里 16dp 成立
+                val band = EdgeGestures.bandOf(sx, widthDp)
+                if (band != null && EdgeGestures.judge(band, dx, dy) ==
+                    EdgeGestures.Verdict.CLAIM) return "边缘带" + band
+                // 全屏横滑：任意起手，横移 48dp 且横向 1.5 倍于纵向
+                if (ax >= 48f && ax >= 1.5f * ay) return if (dx > 0) "全屏左→右" else "全屏右→左"
+                // 误退收窄：只认最底部边缘 40dp 内起手（导航行/输入框
+                // 一带，正常滚动不在这起手）+上移 64dp+纵向 2.2 倍
+                if (hDp > 0 && sy >= topDp + hDp - 40f && dy <= -64f &&
+                    ay >= 2.2f * ax) return "底部边缘上滑"
+                return null
+            }
             when (e.actionMasked) {
                 android.view.MotionEvent.ACTION_DOWN -> {
-                    downX = e.rawX; downY = e.rawY; taken = false
-                    SendQueue.onWebTouched()   // 你一上手,自动滚底立刻停
-                    band = EdgeGestures.bandOf(xDp, widthDp) ?: run {
-                        val yDp = e.rawY / d; val topDp = 92f
-                        val hDp = (if (cardH>0) cardH else 0)/d
-                        when {
-                            yDp in topDp..topDp+32f -> EdgeGestures.Swipe.TOP_IN
-                            hDp>0 && yDp in (topDp+hDp-32f)..(topDp+hDp) -> EdgeGestures.Swipe.BOTTOM_IN
-                            else -> null
-                        }
-                    }
-                    if (nearEdge()) RunLog.i("按钮", "边缘探针 DOWN x=" + xDp.toInt() +
-                        "dp y=" + (e.rawY / d).toInt() + "dp edgeFlags=" + e.edgeFlags +
-                        " 助手带=" + (band ?: "否（归系统或网页）"))
+                    downX = e.rawX; downY = e.rawY; downAt = e.eventTime; state = 0
+                    SendQueue.onWebTouched()
+                    RunLog.i("按钮", "网页触摸 DOWN (" + xDp.toInt() + "," + yDp.toInt() +
+                        ")dp 屏宽=" + widthDp.toInt() + "dp")
                     false
                 }
+                android.view.MotionEvent.ACTION_POINTER_DOWN -> { state = 2; false }
                 android.view.MotionEvent.ACTION_MOVE -> {
-                    val b = band
-                    if (taken) true
-                    else if (b != null && EdgeGestures.triggered(b,
-                            (e.rawX - downX) / d, (e.rawY - downY) / d)) {
-                        taken = true
-                        // 网页已经收到 DOWN 和前几记 MOVE，补 CANCEL 让它干净
-                        // 收尾，不留半截滚动或误点
-                        sendingCancel = true
-                        try {
-                            val c = android.view.MotionEvent.obtain(e)
-                            c.action = android.view.MotionEvent.ACTION_CANCEL
-                            wv.dispatchTouchEvent(c); c.recycle()
-                        } catch (ignored: Exception) {}
-                        sendingCancel = false
-                        RunLog.i("按钮", "网页边缘手势 " + b + " 起手x=" + (downX / d).toInt() +
-                            "dp → " + EdgeGestures.actionOf(b) +
-                            "（HyperOS 原生逻辑：两边往里都是返回）")
-                        onWebGesture?.invoke(EdgeGestures.actionOf(b))
-                        true
-                    } else false
-                }
-                android.view.MotionEvent.ACTION_CANCEL -> {
-                    if (nearEdge() && !taken) RunLog.i("按钮", "边缘探针 CANCEL x=" +
-                        xDp.toInt() + "dp y=" + (e.rawY / d).toInt() +
-                        "dp edgeFlags=" + e.edgeFlags + "（到了助手又被系统抢走）")
-                    band = null; taken = false; false
+                    if (state != 0) state == 1
+                    else {
+                        val dx = (e.rawX - downX) / d; val dy = (e.rawY - downY) / d
+                        val why = judgeAll(dx, dy)
+                        if (why != null) claim(why, dx, dy) else false
+                    }
                 }
                 android.view.MotionEvent.ACTION_UP -> {
-                    val was = taken; band = null; taken = false; was
+                    val dx = (e.rawX - downX) / d; val dy = (e.rawY - downY) / d
+                    if (state == 0) {
+                        val why = judgeAll(dx, dy)
+                        if (why != null) claim(why + "·抬手补判", dx, dy)
+                    }
+                    if (state != 1 && (kotlin.math.abs(dx) > 24f || kotlin.math.abs(dy) > 24f))
+                        RunLog.i("按钮", "网页触摸 UP 未成立 起手=(" + (downX / d).toInt() +
+                            "," + (downY / d).toInt() + ")dp 位移=(" + dx.toInt() + "," +
+                            dy.toInt() + ")dp 时长=" + (e.eventTime - downAt) + "ms")
+                    val was = state == 1; state = 0; was
                 }
-                else -> taken
+                android.view.MotionEvent.ACTION_CANCEL -> {
+                    RunLog.i("按钮", "网页触摸 CANCEL (" + xDp.toInt() + "," + yDp.toInt() +
+                        ")dp（系统抢走）")
+                    state = 0; false
+                }
+                else -> state == 1
             }
         }
     }
@@ -1013,6 +1029,30 @@ class WebCapsule private constructor(c: Context) {
 
     // ---- 长按页原生模式():WebView 藏后台通话,露出是降级开关 ----
     /** 原生页在前:确保 WebView 屏外+INVISIBLE,但绝不 onPause,通话照常。 */
+    /** 边缘带点按转发：raw 坐标换算到网页窗内（顶沿公式同 layoutCard），
+     *  合成 DOWN+UP 派给 WebView，图标在带里也能按；滑退成立时不走这条。 */
+    fun tapAt(rawX: Float, rawY: Float) {
+        main.post {
+            val wv = web ?: return@post
+            if (!borrowed) return@post
+            val dm = ctx.resources.displayMetrics
+            val islandH = IslandGate.islandHeightPx
+            val top = maxOf(if (islandH > 0) islandH else (88 * dm.density).toInt(),
+                (80 * dm.density).toInt()) + (4 * dm.density).toInt()
+            val x = rawX; val y = rawY - top
+            if (y < 0) return@post
+            val now = android.os.SystemClock.uptimeMillis()
+            try {
+                val d = android.view.MotionEvent.obtain(now, now,
+                    android.view.MotionEvent.ACTION_DOWN, x, y, 0)
+                wv.dispatchTouchEvent(d); d.recycle()
+                val u = android.view.MotionEvent.obtain(now, now + 60,
+                    android.view.MotionEvent.ACTION_UP, x, y, 0)
+                wv.dispatchTouchEvent(u); u.recycle()
+            } catch (ignored: Exception) {}
+        }
+    }
+
     fun hideForNative() {
         main.post {
             cardWanted = false
