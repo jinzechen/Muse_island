@@ -30,6 +30,8 @@ class Recorder(ctx: Context, private val listener: WakeListener?) {
     @Volatile
     private var running = false
     private var thread: Thread? = null
+    @Volatile private var generation = 0
+    @Volatile private var activeRecord: AudioRecord? = null
 
     @Volatile
     @JvmField
@@ -51,12 +53,21 @@ class Recorder(ctx: Context, private val listener: WakeListener?) {
     fun start() {
         if (running) return
         running = true
-        thread = Thread({ loop() }, "museisland-recorder").also { it.start() }
+        val gen = ++generation
+        thread = Thread({ loop(gen) }, "museisland-recorder").also { it.start() }
     }
 
     @Synchronized
     fun stop() {
+        // s78:键盘起要当场还麦。旧版只翻旗+interrupt，阻塞在 read
+        // 的线程还持着 AudioRecord，输入法语音照样被占。
         running = false
+        generation++
+        val rec = activeRecord; activeRecord = null
+        if (rec != null) {
+            try { rec.stop() } catch (ignored: Exception) {}
+            try { rec.release() } catch (ignored: Exception) {}
+        }
         thread?.interrupt()
     }
 
@@ -70,18 +81,18 @@ class Recorder(ctx: Context, private val listener: WakeListener?) {
         return d
     }
 
-    private fun loop() { while (running) { if (!loopOnce()) break } }
+    private fun loop(gen: Int) { while (running && gen == generation) { if (!loopOnce(gen)) break } }
 
-    private fun loopOnce(): Boolean {
+    private fun loopOnce(gen: Int): Boolean {
         // 不抢键盘/其他App:别人录音时不持麦等待,结束才恢复
-        while (running) {
+        while (running && gen == generation) {
             val am0 = ctx.getSystemService(android.media.AudioManager::class.java)
             val other = try { am0?.activeRecordingConfigurations?.isNotEmpty() == true }
                 catch (ignored: Exception) { false }
             if (!other) break
             try { Thread.sleep(700) } catch (ignored: Exception) {}
         }
-        if (!running) return false
+        if (!running || gen != generation) return false
         val minBuf = AudioRecord.getMinBufferSize(
             SAMPLE_RATE,
             AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT
@@ -130,6 +141,7 @@ class Recorder(ctx: Context, private val listener: WakeListener?) {
             } catch (e: Exception) {
                 Log.w(TAG, "AEC init", e)
             }
+            activeRecord = rec
             rec.startRecording()
             Log.i(TAG, "recording AAC 16kbps, segment 20s, upload+delete local")
             val buf = ShortArray(SAMPLE_RATE / 10)
@@ -137,7 +149,7 @@ class Recorder(ctx: Context, private val listener: WakeListener?) {
             var loudSince = 0L
             var voiceNotifiedAt = 0L
             val info = MediaCodec.BufferInfo()
-            while (running) {
+            while (running && gen == generation) {
                 // 让话筒：其他App/输入法在录音时立即释放麦克风，等它结束再恢复
                 val amYield = ctx.getSystemService(android.media.AudioManager::class.java)
                 val otherRecording = try {
@@ -238,16 +250,14 @@ class Recorder(ctx: Context, private val listener: WakeListener?) {
                 }
             } catch (ignored: Exception) {
             }
+            if (activeRecord === rec) activeRecord = null
             if (rec != null) {
-                try {
-                    rec.stop()
-                } catch (ignored: Exception) {
-                }
-                rec.release()
+                try { rec.stop() } catch (ignored: Exception) {}
+                try { rec.release() } catch (ignored: Exception) {}
             }
-            if (running) try { Thread.sleep(2000) } catch (ignored: Exception) {}
+            if (running && gen == generation) try { Thread.sleep(2000) } catch (ignored: Exception) {}
         }
-        return running
+        return running && gen == generation
     }
 
     companion object {

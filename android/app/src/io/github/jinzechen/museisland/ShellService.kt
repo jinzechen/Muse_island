@@ -91,7 +91,10 @@ class ShellService : Service() {
         // 的闸同样不破，绝不借键盘落下偷偷开录音。
         ImeWatch.listeners.add { h ->
             val up = h > 80 * resources.displayMetrics.density
-            if (up) { recorder?.stop(); RunLog.i("键盘", "键盘起来，持续录音让麦") }
+            // s78:通话麦让行全局判定，不只挂会话 insets——通话中切到
+            // 别的 App 弹键盘时会话不在场，让麦永不触发。
+            WebCapsule.get(this).micYieldForKeyboard(up)
+            if (up) { recorder?.stop(); RunLog.i("键盘", "键盘起来，持续录音+通话麦让给输入法") }
             else if (!userPaused && AppConfig.recordingEnabled(this) &&
                 hasRecordPermission() && !IslandState.inCallNow) {
                 recorder?.start(); RunLog.i("键盘", "键盘落下，持续录音恢复")

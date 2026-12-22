@@ -1,5 +1,13 @@
 # 更新记录
 
+## 0.3.0（2026-12-22）
+
+- 通话状态干涉键盘语音输入：键盘起落改全局窗口表判定，通话中
+  切到别的 App 弹键盘也让麦（旧版只挂会话 insets，会话不在场
+  永不触发）；通话麦 sender/gUM/stream 全部音频轨去重 stop
+  真释放（replaceTrack(null) 只断发送不释放设备），键盘落下
+  重新 getUserMedia 接回；持续录音 stop 同步释放 AudioRecord。
+
 ## 0.2.9（2026-12-22）
 
 - 网页返回预测动效（学 AOSP predictive back / 官方 motion spec）：

@@ -428,10 +428,20 @@ __lvlLog('bridge installed interval=33ms');
    pcs.forEach(function(pc){try{(pc.getSenders?pc.getSenders():[]).forEach(function(sn){
      if(sn.track&&sn.track.kind==='audio')senders.push(sn);});}catch(e){}});
    window.__miYieldSenders=senders;
+   // s78:replaceTrack(null)只断发送不释放设备。sender轨、gUM轨、
+   // stream轨去重后全 stop，通话麦才真还给输入法语音。
+   var seen={},tracks=[];
+   var add=function(t){if(t&&t.kind==='audio'&&!seen[t.id]){seen[t.id]=1;tracks.push(t);}};
+   senders.forEach(function(sn){add(sn.track);});
+   (window.__miMicTracks||[]).forEach(add);
+   if(window.__miMicStream)window.__miMicStream.getAudioTracks().forEach(add);
    senders.forEach(function(sn){try{sn.replaceTrack(null);}catch(e){}});
-   (window.__miMicTracks||[]).forEach(function(t){try{t.stop();}catch(e){}});
-   window.__miMicTracks=[];window.__miMicYielded=1;
-   return 'ok=1 yielded senders='+senders.length;
+   var stopped=0;tracks.forEach(function(t){try{t.stop();stopped++;}catch(e){}});
+   if(window.__miMicSrc){try{window.__miMicSrc.disconnect();}catch(e){}}
+   window.__miMicAn=null;window.__miMicSrc=null;window.__miMicAnTrackId='';
+   window.__miMicTracks=[];window.__miMicStream=null;window.__miMicYielded=1;
+   var liveLeft=tracks.filter(function(t){return t.readyState==='live';}).length;
+   return 'ok='+(liveLeft?0:1)+' yielded senders='+senders.length+' stopped='+stopped+' liveLeft='+liveLeft;
   }
   if(!window.__miMicYielded)return 'ok=1 not-yielded';
   window.__miMicYielded=0;
