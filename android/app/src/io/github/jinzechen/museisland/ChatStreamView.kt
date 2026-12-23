@@ -111,7 +111,9 @@ class ChatStreamView(ctx: Context) : FrameLayout(ctx) {
     /** s144 网页端文件条目：名字/地址/大小，点按下载到 Download。 */
     class WebFile(rawName: String, val url: String, val size: String,
                   val thumb: String = "", val kind: String = "",
-                  val text: String = "", val msgId: String = "") {
+                  val text: String = "", val msgId: String = "", val role: String = "") {
+        // s238:用户自己上传的文件不要下载钮;判不出角色保留下载钮
+        val mine: Boolean get() = role == "user"
         // s220:哈希/UUID名不许上卡,兜底真名带扩展名,下载落盘也不用哈希名
         val name: String = if (isHashy(rawName))
             if (kind.isNotEmpty()) "文件." + kind else "文件" else rawName
@@ -176,7 +178,7 @@ class ChatStreamView(ctx: Context) : FrameLayout(ctx) {
                 files.add(WebFile(o.optString("name").ifEmpty { "download" },
                     url, o.optString("size"), o.optString("thumb"),
                     o.optString("kind").lowercase(),
-                    o.optString("text"), o.optString("msg")))
+                    o.optString("text"), o.optString("msg"), o.optString("role")))
             }
         } catch (ignored: Exception) {}
         if (files.isEmpty()) return
@@ -212,7 +214,7 @@ class ChatStreamView(ctx: Context) : FrameLayout(ctx) {
                 setPadding(dp(8), dp(6), dp(14), dp(6))
                 minimumHeight = dp(56)
                 isClickable = true
-                contentDescription = "文件 " + f.name + "，点按预览，下载钮下载，共享钮其他软件打开"
+                contentDescription = "文件 " + f.name + "，点按预览" + (if (f.mine) "" else "，下载钮下载") + "，共享钮其他软件打开"
                 setOnClickListener { onPreview(f) }
             }
             // s204/s205:下载钮+共享钮贴在文件右边,点卡预览
@@ -231,7 +233,7 @@ class ChatStreamView(ctx: Context) : FrameLayout(ctx) {
             }
             col.addView(nameView)
             val subView = TextView(context).apply {
-                text = listOf(ext, f.size, "点按预览 · 下载钮下载")
+                text = listOf(ext, f.size, if (f.mine) "点按预览" else "点按预览 · 下载钮下载")
                     .filter { it.isNotEmpty() }.joinToString(" · ")
                 textSize = 13f; setTextColor(IslandColors.TEXT_SEC); maxLines = 1
             }
@@ -284,7 +286,7 @@ class ChatStreamView(ctx: Context) : FrameLayout(ctx) {
                                     f.name.startsWith("文件."))) {
                                 nameView.text = title + ".md"
                                 thumbLabel.text = "MD"
-                                subView.text = listOf("MD", f.size, "点按预览 · 下载钮下载")
+                                subView.text = listOf("MD", f.size, if (f.mine) "点按预览" else "点按预览 · 下载钮下载")
                                     .filter { it.isNotEmpty() }.joinToString(" · ")
                             }
                         }
@@ -294,7 +296,7 @@ class ChatStreamView(ctx: Context) : FrameLayout(ctx) {
             }
             card.addView(col, LinearLayout.LayoutParams(0,
                 LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { leftMargin = dp(10) })
-            card.addView(btn, LinearLayout.LayoutParams(dp(48), dp(48)))
+            if (!f.mine) card.addView(btn, LinearLayout.LayoutParams(dp(48), dp(48)))
             card.addView(shareBtn, LinearLayout.LayoutParams(dp(48), dp(48)))
             e.files.addView(card, LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,

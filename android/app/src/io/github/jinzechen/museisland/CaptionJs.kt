@@ -263,7 +263,7 @@ function __capFiles(el){var out=[],seen={};try{
    __capDiag('file kind='+(kind||'-')+' nameClass='+(__hashy(name)?'hash':'real')+
     ' nameLen='+name.length+' size='+(size?'yes':'no'));}
   var docText='';try{docText=__capDocText(el,kind);}catch(e){}
-  out.push({name:name.slice(0,120),url:href,size:size,thumb:thumb,kind:kind,text:docText,msg:el.getAttribute('data-message-id')||''});if(out.length>=12)break;}}catch(e){}return out;}
+  out.push({name:name.slice(0,120),url:href,size:size,thumb:thumb,kind:kind,text:docText,msg:el.getAttribute('data-message-id')||'',role:(function(){try{return __capClassify(el).role||'';}catch(e){return '';}})()});if(out.length>=12)break;}}catch(e){}return out;}
 window.__nlCapScan=function(){try{
  if(!window.IslandBridge||!document.body)return;
  var now=Date.now();if(now-__capLastScan<350)return;__capLastScan=now;

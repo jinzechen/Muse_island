@@ -75,7 +75,8 @@ class AssistantSession(ctx: Context) : VoiceInteractionSession(ctx) {
     private var sessionKeyboardUp = false
 
     private val autoHide = Runnable {
-        if (!IslandState.inCallNow && !IslandPhase.callIntent) {
+        if (Surface.current == SurfaceState.WEB) { armAutoHide() }
+        else if (!IslandState.inCallNow && !IslandPhase.callIntent) {
             Log.i(TAG, "auto hide (idle, no call)"); hideReason = "idle"
             Surface.go(SurfaceState.ISLAND, "十分钟没人碰")
         } else Log.i(TAG, "auto hide skipped, call alive")
@@ -591,7 +592,7 @@ class AssistantSession(ctx: Context) : VoiceInteractionSession(ctx) {
             // v50:挂断只断通话,长按页留文字态还能打字;点外面/收起才回岛
             hideReason = "hangup-stay"
             if (Surface.current == SurfaceState.WEB)
-                Surface.go(SurfaceState.PANEL, "挂断留页回长按页文字态")
+                RunLog.i("网页", "挂断了,网页留着不自动退出")
             panel?.setCallEnded(true); dock?.setTextMode(true)
             addMsg("通话已结束，可打字。想再通话点坞上的重新通话，点外面就收起。")
             armAutoHide()
@@ -1074,6 +1075,7 @@ class AssistantSession(ctx: Context) : VoiceInteractionSession(ctx) {
     /** s209 任何文件可预览:按类型分发,打不开给目录/元信息+共享出口。 */
     private fun previewWebFile(f: ChatStreamView.WebFile) {
         val pv = panel?.mdPreview ?: return
+        pv.showDownload = !f.mine
         pv.onDownload = { WebCapsule.get(context).downloadFile(f.name, f.url, f.text, f.msgId) }
         pv.onShare = { WebCapsule.get(context).shareFile(f.name, f.url, f.text, f.msgId) }
         addMsg("正在打开预览「" + f.name + "」…")
@@ -1085,7 +1087,11 @@ class AssistantSession(ctx: Context) : VoiceInteractionSession(ctx) {
         }
         if (f.mayBeText) {
             // s220:未知/无扩展名先取正文,可读就渲染(md认标题/标记),不可读退二进制
-            WebCapsule.get(context).fetchFileText(f.url) { text ->
+            val wc2 = WebCapsule.get(context)
+            val getText: ((String?) -> Unit) -> Unit =
+                if (f.url.startsWith("card://")) { cb -> wc2.extractCardText(f.name, f.msgId, cb) }
+                else { cb -> wc2.fetchFileText(f.url, cb) }
+            getText { text ->
                 val readable = text != null && text.trim() !in setOf("{}", "[]", "null", "undefined") &&
                     text.take(4096).let { h ->
                     h.isNotEmpty() && h.count { it.code < 9 || it.code in 14..31 ||
@@ -1215,7 +1221,11 @@ class AssistantSession(ctx: Context) : VoiceInteractionSession(ctx) {
                         }
                     },
                     { f, cb ->
-                        WebCapsule.get(context).fetchFileText(f.url) { t -> cb(t) }
+                        val wc3 = WebCapsule.get(context)
+                        if (f.url.startsWith("card://")) {
+                            if (wc3.webRevealed()) cb(null)
+                            else wc3.extractCardText(f.name, f.msgId) { t -> cb(t) }
+                        } else wc3.fetchFileText(f.url) { t -> cb(t) }
                     })
         }
         // 状态过期了形象也回常态：页面冻住时头像 sha 跟状态词一起冻，

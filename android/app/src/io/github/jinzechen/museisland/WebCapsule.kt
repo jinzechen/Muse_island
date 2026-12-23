@@ -500,8 +500,9 @@ class WebCapsule private constructor(c: Context) {
                 RunLog.w("网页", "官网页面死了（" + reason + "），我拦下来自动退避重载，不会把灰错误页摊给你")
                 DiagProbe.run(web, "页面判死:" + reason)
             }
-            if (borrowed) hideCardToOffscreen()
-            if (schedule) scheduleReload()
+            // s241:用户在网页停留阅读,判死也不自动退出/重载打断;退了再修
+            if (borrowed) RunLog.w("网页", "页面判死但你在网页停留,不自动退出不重载")
+            else if (schedule) scheduleReload()
         }
     }
 
@@ -739,10 +740,13 @@ class WebCapsule private constructor(c: Context) {
             return
         }
         if (url.startsWith("card://")) {
-            clickWebCard(name, msgId) { ok ->
-                if (!ok) main.post { android.widget.Toast.makeText(ctx,
-                    "这张卡网页没给地址,正文也没取到,共享不了;到网页端长按它能下载",
-                    android.widget.Toast.LENGTH_LONG).show() }
+            extractCardText(name, msgId) { t ->
+                if (!t.isNullOrBlank()) shareFile(name, url, t, msgId)
+                else clickWebCard(name, msgId) { ok ->
+                    if (!ok) main.post { android.widget.Toast.makeText(ctx,
+                        "这张卡网页没给地址,正文也没取到,共享不了;到网页端长按它能下载",
+                        android.widget.Toast.LENGTH_LONG).show() }
+                }
             }
             return
         }
@@ -828,7 +832,7 @@ class WebCapsule private constructor(c: Context) {
                 "var scope=document;" +
                 "if(mid){var m=document.querySelector('[data-message-id=\"'+mid.replace(/\"/g,'')+'\"]');" +
                 "if(m)scope=m;}" +
-                "var btns=scope.querySelectorAll('button,[role=button],a[href]');" +
+                "var btns=scope.querySelectorAll('button,[role=button],a[href],[data-file-id],[data-attachment-id],div,span');" +
                 "var best=null,bestLen=1e18;" +
                 "for(var i=0;i<btns.length;i++){var t=(btns[i].innerText||btns[i].textContent||'').trim();" +
                 "if(t.length>300)continue;" +
@@ -851,6 +855,90 @@ class WebCapsule private constructor(c: Context) {
         }
     }
 
+
+    // s240:正文不在消息DOM,点开卡预览层才渲染。程序化点卡→等预览层
+    // →Turndown式提取→关预览层,经MuseFetch桥回传。缓存防重复点。
+    private val cardTextCache = java.util.concurrent.ConcurrentHashMap<String, String>()
+    private val cardTextWaiters = java.util.concurrent.ConcurrentHashMap<String,
+        MutableList<(String?) -> Unit>>()
+    fun extractCardText(name: String, msgId: String, cb: (String?) -> Unit) {
+        val key = msgId + "|" + name
+        cardTextCache[key]?.let { cb(it); return }
+        synchronized(cardTextWaiters) {
+            val w = cardTextWaiters[key]
+            if (w != null) { w.add(cb); return }
+            cardTextWaiters[key] = mutableListOf(cb)
+        }
+        fun done(t: String?) {
+            val ws = synchronized(cardTextWaiters) { cardTextWaiters.remove(key) }
+            if (!t.isNullOrBlank()) cardTextCache[key] = t
+            RunLog.i("文件卡", "预览层提取 nameLen=" + name.length +
+                " textLen=" + (t?.length ?: 0))
+            ws?.forEach { it(t) }
+        }
+        main.post {
+            val wv = web ?: run { done(null); return@post }
+            val id = "x" + fetchSeq.incrementAndGet()
+            fetchTextCbs[id] = { t -> done(t) }
+            main.postDelayed({
+                if (fetchTextCbs.remove(id) != null) {
+                    RunLog.w("文件卡", "预览层提取超时"); done(null) }
+            }, 20000)
+            val stem = name.substringBeforeLast('.')
+            val js = "(function(){try{" +
+                "var mid=" + org.json.JSONObject.quote(msgId) + ";" +
+                "var stem=" + org.json.JSONObject.quote(stem) + ";" +
+                "var id=" + org.json.JSONObject.quote(id) + ";" +
+                "function fail(){try{window.MuseFetch.fail(id);}catch(e){}}" +
+                "var scope=document;" +
+                "if(mid){var m=document.querySelector('[data-message-id=\"'+mid.replace(/\"/g,'')+'\"]');if(m)scope=m;}" +
+                "var els=scope.querySelectorAll('button,[role=button],a[href],[data-file-id],[data-attachment-id],div,span');" +
+                "var best=null,bestLen=1e18;" +
+                "for(var i=0;i<els.length;i++){var t=(els[i].innerText||els[i].textContent||'').trim();" +
+                "if(t.length<2||t.length>300)continue;" +
+                "if(stem&&t.indexOf(stem)>=0&&t.length<bestLen){bestLen=t.length;best=els[i];}}" +
+                "if(!best){fail();return;}" +
+                "best.click();" +
+                "function inline(n){var s='';for(var i=0;i<n.childNodes.length;i++){var c=n.childNodes[i];" +
+                "if(c.nodeType===3){s+=c.nodeValue;continue;}if(c.nodeType!==1)continue;var tg=c.tagName;" +
+                "if(/^(SCRIPT|STYLE|BUTTON|SVG|NOSCRIPT)$/.test(tg))continue;" +
+                "if(tg==='BR'){s+='\\n';continue;}" +
+                "if(tg==='STRONG'||tg==='B'){s+='**'+inline(c)+'**';continue;}" +
+                "if(tg==='CODE'){s+='`'+(c.textContent||'')+'`';continue;}" +
+                "if(tg==='A'){s+=inline(c);continue;}s+=inline(c);}return s;}" +
+                "function toMd(root){var out=[];" +
+                "function walk(n){for(var i=0;i<n.children.length;i++){var c=n.children[i],tg=c.tagName;" +
+                "if(/^(SCRIPT|STYLE|BUTTON|SVG|NOSCRIPT|INPUT|TEXTAREA|SELECT)$/.test(tg))continue;" +
+                "if(/^H[1-6]$/.test(tg)){out.push('#'.repeat(+tg[1])+' '+inline(c).trim());continue;}" +
+                "if(tg==='P'){var p=inline(c).trim();if(p)out.push(p);continue;}" +
+                "if(tg==='PRE'){out.push('```\\n'+(c.textContent||'')+'\\n```');continue;}" +
+                "if(tg==='LI'){var lt=inline(c).trim();if(lt)out.push('- '+lt);continue;}" +
+                "if(tg==='TR'){var cells=[];for(var m=0;m<c.children.length;m++)cells.push(inline(c.children[m]).trim());" +
+                "if(cells.join('').trim())out.push('| '+cells.join(' | ')+' |');continue;}" +
+                "walk(c);}}" +
+                "walk(root);return out.join('\\n\\n').trim();}" +
+                "var tries=0;var iv=setInterval(function(){tries++;" +
+                "var nodes=document.querySelectorAll('div,section,article');" +
+                "var bb=null,bl=1e18;" +
+                "for(var i=0;i<nodes.length;i++){var n=nodes[i];" +
+                "if(n.closest&&n.closest('[data-message-id]'))continue;" +
+                "var h1=n.querySelector('h1'),h2=n.querySelector('h2'),p=n.querySelector('p,li,pre');" +
+                "if(!(h1||(h2&&p)))continue;" +
+                "var len=(n.textContent||'').trim().length;" +
+                "if(len<40||len>300000)continue;" +
+                "if(len<bl){bl=len;bb=n;}}" +
+                "if(bb||tries>24){clearInterval(iv);var txt=bb?toMd(bb):'';" +
+                "try{document.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true}));}catch(e){}" +
+                "setTimeout(function(){try{var ds=document.querySelectorAll('[role=dialog] button');" +
+                "for(var j=0;j<ds.length;j++){var al=(ds[j].getAttribute('aria-label')||'');" +
+                "if(/关闭|close/i.test(al)){ds[j].click();break;}}}catch(e){}},400);" +
+                "if(txt.length>=40){try{window.MuseFetch.text(id,txt.slice(0,262144));}catch(e){fail();}}" +
+                "else fail();}},350);" +
+                "}catch(e){try{window.MuseFetch.fail(" + org.json.JSONObject.quote(id) + ");}catch(_){}}})()"
+            wv.evaluateJavascript(js, null)
+        }
+    }
+
     fun downloadFile(name: String, url: String, text: String = "", msgId: String = "") {
         // s232:正文在手按真名落Download,不再toast死路
         if (text.isNotBlank()) {
@@ -858,10 +946,13 @@ class WebCapsule private constructor(c: Context) {
             return
         }
         if (url.startsWith("card://")) {
-            clickWebCard(name, msgId) { ok ->
-                if (!ok) main.post { android.widget.Toast.makeText(ctx,
-                    "这张卡网页没给地址,正文也没取到,暂时下不了;到网页端长按它能下载",
-                    android.widget.Toast.LENGTH_LONG).show() }
+            extractCardText(name, msgId) { t ->
+                if (!t.isNullOrBlank()) downloadFile(name, url, t, msgId)
+                else clickWebCard(name, msgId) { ok ->
+                    if (!ok) main.post { android.widget.Toast.makeText(ctx,
+                        "这张卡网页没给地址,正文也没取到,暂时下不了;到网页端长按它能下载",
+                        android.widget.Toast.LENGTH_LONG).show() }
+                }
             }
             return
         }

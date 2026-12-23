@@ -99,8 +99,11 @@ class MdPreviewView(ctx: Context) : FrameLayout(ctx) {
     private val image = ImageView(ctx)
     private val video = VideoView(ctx)
     var onDownload: () -> Unit = {}
+    var showDownload: Boolean = true
+        set(v) { field = v; dlBtn.visibility = if (v) VISIBLE else GONE }
     var onShare: () -> Unit = {}
     var onClose: () -> Unit = {}
+    private lateinit var dlBtn: android.view.View
 
     init {
         elevation = dp(30).toFloat()
@@ -119,10 +122,10 @@ class MdPreviewView(ctx: Context) : FrameLayout(ctx) {
             typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
         }
         head.addView(title, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
-        val dl = iconOnlyButton(ctx, "download", "下载到 Download 文件夹",
+        dlBtn = iconOnlyButton(ctx, "download", "下载到 Download 文件夹",
             IslandColors.YELLOW, Color.BLACK, iconDp = 22, stroke = 0)
-        dl.setOnClickListener { onDownload() }
-        head.addView(dl, LinearLayout.LayoutParams(dp(44), dp(44)))
+        dlBtn.setOnClickListener { onDownload() }
+        head.addView(dlBtn, LinearLayout.LayoutParams(dp(44), dp(44)))
         val sh = iconOnlyButton(ctx, "share", "共享到其他软件打开", iconDp = 20)
         sh.setOnClickListener { onShare() }
         head.addView(sh, LinearLayout.LayoutParams(dp(44), dp(44)).apply { leftMargin = dp(8) })
