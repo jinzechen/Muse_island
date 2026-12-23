@@ -1074,13 +1074,20 @@ class AssistantSession(ctx: Context) : VoiceInteractionSession(ctx) {
     /** s209 任何文件可预览:按类型分发,打不开给目录/元信息+共享出口。 */
     private fun previewWebFile(f: ChatStreamView.WebFile) {
         val pv = panel?.mdPreview ?: return
-        pv.onDownload = { WebCapsule.get(context).downloadFile(f.name, f.url) }
-        pv.onShare = { WebCapsule.get(context).shareFile(f.name, f.url) }
+        pv.onDownload = { WebCapsule.get(context).downloadFile(f.name, f.url, f.text, f.msgId) }
+        pv.onShare = { WebCapsule.get(context).shareFile(f.name, f.url, f.text, f.msgId) }
         addMsg("正在打开预览「" + f.name + "」…")
+        // s232:正文已随卡上报就直接渲染全文,不fetch占位地址
+        if (f.text.isNotBlank() && f.text.trim() !in setOf("{}", "[]", "null")) {
+            if (f.isMd || f.text.trimStart().startsWith("#")) pv.show(f.name, f.text)
+            else pv.showText(f.name, f.text)
+            return
+        }
         if (f.mayBeText) {
             // s220:未知/无扩展名先取正文,可读就渲染(md认标题/标记),不可读退二进制
             WebCapsule.get(context).fetchFileText(f.url) { text ->
-                val readable = text != null && text.take(4096).let { h ->
+                val readable = text != null && text.trim() !in setOf("{}", "[]", "null", "undefined") &&
+                    text.take(4096).let { h ->
                     h.isNotEmpty() && h.count { it.code < 9 || it.code in 14..31 ||
                         it.code == 0xFFFD } < h.length * 0.02 }
                 when {
@@ -1187,9 +1194,9 @@ class AssistantSession(ctx: Context) : VoiceInteractionSession(ctx) {
             for ((fid, fjson) in synchronized(IslandState.captionFilesById) {
                     LinkedHashMap(IslandState.captionFilesById) })
                 panel?.chat?.setCaptionFiles(fid, fjson,
-                    { f -> WebCapsule.get(context).downloadFile(f.name, f.url) },
+                    { f -> WebCapsule.get(context).downloadFile(f.name, f.url, f.text, f.msgId) },
                     { f -> previewWebFile(f) },
-                    { f -> WebCapsule.get(context).shareFile(f.name, f.url) },
+                    { f -> WebCapsule.get(context).shareFile(f.name, f.url, f.text, f.msgId) },
                     { f, cb ->
                         val src = f.thumb.ifEmpty { f.url }
                         WebCapsule.get(context).fetchFileBytes(f.name, src, 4_194_304) { file ->

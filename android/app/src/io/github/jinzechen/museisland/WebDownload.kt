@@ -55,6 +55,27 @@ object DownloadSync {
 }
 
 object WebDownload {
+    // s232:点网页卡兜底时页面触发的下载用期望真名落盘,不用猜名
+    @Volatile private var expectedName = ""
+    @Volatile private var expectedAt = 0L
+    fun expectName(name: String) {
+        expectedName = sanitize(name); expectedAt = System.currentTimeMillis()
+    }
+    /** s232:正文在手直接落 Download(真名),复用 MediaStore 原子发布。 */
+    fun saveBytes(ctx: Context, name: String, bytes: ByteArray, mime: String) {
+        if (bytes.isEmpty()) { toast(ctx, "下载失败，没拿到文件内容"); return }
+        Thread {
+            try {
+                val dir = File(ctx.cacheDir, "web-download").apply { mkdirs() }
+                val tmp = File(dir, System.currentTimeMillis().toString() + ".part")
+                tmp.writeBytes(bytes)
+                publish(ctx, tmp, sanitize(name), mime)
+            } catch (e: Exception) {
+                RunLog.w("下载", "正文落盘失败:" + e.message)
+                toast(ctx, "下载存失败：" + e.message)
+            }
+        }.start()
+    }
     private const val BRIDGE = "IslandDownload"
     private val main = Handler(Looper.getMainLooper())
     private val pending = HashMap<Long, String>()
@@ -128,7 +149,10 @@ object WebDownload {
     }
 
     private fun handle(ctx: Context, wv: WebView, url: String, ua: String?,
-                       name: String, mime: String?) {
+                       rawName: String, mime: String?) {
+            val name = if (expectedName.isNotBlank() &&
+                System.currentTimeMillis() - expectedAt < 20000) {
+                val n = expectedName; expectedName = ""; n } else rawName
             RunLog.i("下载", "点下载 name=" + name + " mime=" + mime +
                 " scheme=" + url.substringBefore(':'))
             if (url.startsWith("blob:") || url.startsWith("data:")) {

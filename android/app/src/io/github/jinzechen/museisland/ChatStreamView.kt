@@ -37,6 +37,8 @@ class ChatStreamView(ctx: Context) : FrameLayout(ctx) {
 
     /** s220:取回的正文可读才上摘录,二进制乱码不许糊卡面。 */
     private fun isReadableText(t: String): Boolean {
+        // s232:Promise序列化出的{}不是正文,不许上卡面/预览
+        if (t.trim() in setOf("{}", "[]", "null", "undefined")) return false
         val head = t.take(4096); if (head.isEmpty()) return false
         val bad = head.count { it.code < 9 || it.code in 14..31 || it.code == 0xFFFD }
         return bad < head.length * 0.02
@@ -108,7 +110,8 @@ class ChatStreamView(ctx: Context) : FrameLayout(ctx) {
 
     /** s144 网页端文件条目：名字/地址/大小，点按下载到 Download。 */
     class WebFile(rawName: String, val url: String, val size: String,
-                  val thumb: String = "", val kind: String = "") {
+                  val thumb: String = "", val kind: String = "",
+                  val text: String = "", val msgId: String = "") {
         // s220:哈希/UUID名不许上卡,兜底真名带扩展名,下载落盘也不用哈希名
         val name: String = if (isHashy(rawName))
             if (kind.isNotEmpty()) "文件." + kind else "文件" else rawName
@@ -161,6 +164,9 @@ class ChatStreamView(ctx: Context) : FrameLayout(ctx) {
         onShare: (WebFile) -> Unit = onDownload,
         onThumb: ((WebFile, (android.graphics.Bitmap?) -> Unit) -> Unit)? = null,
         onSnippet: ((WebFile, (String?) -> Unit) -> Unit)? = null) {
+        // s232:清单带正文时json可达256KB,没变就别反复解析
+        entries.lastOrNull { it.key == "cap:" + id }?.let {
+            if (it.files.tag == json) return }
         val files = ArrayList<WebFile>()
         try {
             val arr = org.json.JSONArray(json)
@@ -169,7 +175,8 @@ class ChatStreamView(ctx: Context) : FrameLayout(ctx) {
                 val url = o.optString("url"); if (url.isEmpty()) continue
                 files.add(WebFile(o.optString("name").ifEmpty { "download" },
                     url, o.optString("size"), o.optString("thumb"),
-                    o.optString("kind").lowercase()))
+                    o.optString("kind").lowercase(),
+                    o.optString("text"), o.optString("msg")))
             }
         } catch (ignored: Exception) {}
         if (files.isEmpty()) return
@@ -257,14 +264,14 @@ class ChatStreamView(ctx: Context) : FrameLayout(ctx) {
                 }
             }
             // s209 文本类卡内正文摘录3行;s220未知类型也取,身份丢了内容还在
-            if (f.mayBeText && onSnippet != null) {
+            if (f.mayBeText && (f.text.isNotBlank() || onSnippet != null)) {
                 val snip = TextView(context).apply {
                     textSize = 12.5f; setTextColor(IslandColors.TEXT_SEC)
                     maxLines = 3; ellipsize = android.text.TextUtils.TruncateAt.END
                     typeface = Typeface.MONOSPACE; visibility = GONE
                 }
                 col.addView(snip)
-                onSnippet.invoke(f) { t ->
+                val deliver: (String?) -> Unit = { t ->
                     if (!t.isNullOrBlank() && isReadableText(t)) post {
                         snip.text = t.replace(Regex("\\s+"), " ").trim().take(240)
                         snip.visibility = VISIBLE
@@ -283,6 +290,7 @@ class ChatStreamView(ctx: Context) : FrameLayout(ctx) {
                         }
                     }
                 }
+                if (f.text.isNotBlank()) deliver(f.text) else onSnippet?.invoke(f, deliver)
             }
             card.addView(col, LinearLayout.LayoutParams(0,
                 LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { leftMargin = dp(10) })

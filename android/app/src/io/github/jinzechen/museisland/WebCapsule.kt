@@ -248,6 +248,7 @@ class WebCapsule private constructor(c: Context) {
                     insets
                 }
                 wv.addJavascriptInterface(PageBridge(), "IslandBridge")
+                wv.addJavascriptInterface(FetchBridge(), "MuseFetch")
                 WebDownload.install(ctx, wv, "IslandBridge")
                 wv.addJavascriptInterface(AvatarCapture.Bridge(ctx), "IslandAnim")
                 wv.webChromeClient = object : WebChromeClient() {
@@ -657,100 +658,213 @@ class WebCapsule private constructor(c: Context) {
 
     /** 用户点「立刻再试一次」：失败后是新一轮；还在拨就别傻等，立刻换下一招。 */
     /** s144 文件卡点按下载：复用 WebDownload 通道落 Download。 */
-    /** s205:共享到其他软件打开——同源 fetch 取字节落私有 shared/,
-     *  经只读 provider 临时授权,ACTION_SEND 选择器;大文件退下载。 */
-    fun shareFile(name: String, url: String) {
-        if (url.startsWith("card://")) { main.post {
-            android.widget.Toast.makeText(ctx,
-                "这张卡网页没给地址,暂时共享不了,到网页端点它能预览",
-                android.widget.Toast.LENGTH_LONG).show() }; return }
-        main.post {
-            val wv = web ?: run { android.widget.Toast.makeText(ctx,"网页还没起来,稍等再共享",android.widget.Toast.LENGTH_SHORT).show(); return@post }
-            android.widget.Toast.makeText(ctx,"正在准备「" + name + "」…",android.widget.Toast.LENGTH_SHORT).show()
-            val js = "(async()=>{try{var r=await fetch(" + org.json.JSONObject.quote(url) +
-                ",{credentials:'include'});if(!r.ok)return '';var b=await r.arrayBuffer();" +
-                "if(b.byteLength>33554432)return 'TOOBIG';var u=new Uint8Array(b),o='';" +
-                "for(var i=0;i<u.length;i+=32768)o+=String.fromCharCode.apply(null,u.subarray(i,i+32768));" +
-                "return btoa(o);}catch(e){return '';}})()"
-            wv.evaluateJavascript(js) { v ->
-                val t = try { org.json.JSONArray("[" + (v ?: "null") + "]").optString(0) }
-                    catch (e: Exception) { "" }
-                when {
-                    t == "TOOBIG" -> { android.widget.Toast.makeText(ctx,"文件太大,改走下载",android.widget.Toast.LENGTH_SHORT).show(); downloadFile(name, url) }
-                    t.isEmpty() -> android.widget.Toast.makeText(ctx,"共享没取到文件,点下载钮可直接下载",android.widget.Toast.LENGTH_SHORT).show()
-                    else -> Thread {
-                        try {
-                            val dir = java.io.File(ctx.filesDir, "shared").apply { mkdirs() }
-                            val safe = name.replace(Regex("[^\\w.\\-\\u4e00-\\u9fff ]"), "_")
-                            val f = java.io.File(dir, safe)
-                            f.writeBytes(android.util.Base64.decode(t, android.util.Base64.DEFAULT))
-                            val uri = LogFileProvider.sharedUriFor(safe)
-                            val mime = android.webkit.MimeTypeMap.getSingleton()
-                                .getMimeTypeFromExtension(safe.substringAfterLast('.', "").lowercase())
-                                ?: if (safe.endsWith(".md", true)) "text/markdown" else "application/octet-stream"
-                            val send = android.content.Intent(android.content.Intent.ACTION_SEND).apply {
-                                type = mime
-                                putExtra(android.content.Intent.EXTRA_STREAM, uri)
-                                addFlags(android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                            }
-                            main.post {
-                                ctx.startActivity(android.content.Intent.createChooser(send, "共享到其他软件打开")
-                                    .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK))
-                            }
-                        } catch (e: Exception) { main.post { android.widget.Toast.makeText(ctx,"共享失败:" + e.message,android.widget.Toast.LENGTH_LONG).show() } }
-                    }.start()
-                }
-            }
+    /** s232:fetch结果必须经JS桥回传——evaluateJavascript不等Promise,
+     *  async IIFE的返回值被序列化成{},摘录/预览曾整页{}。 */
+    private val fetchSeq = java.util.concurrent.atomic.AtomicLong(0)
+    private val fetchTextCbs = java.util.concurrent.ConcurrentHashMap<String, (String?) -> Unit>()
+    private val fetchByteCbs = java.util.concurrent.ConcurrentHashMap<String, (java.io.File?) -> Unit>()
+    private val fetchByteFiles = java.util.concurrent.ConcurrentHashMap<String, Pair<java.io.File, java.io.FileOutputStream>>()
+
+    inner class FetchBridge {
+        @android.webkit.JavascriptInterface
+        fun text(id: String, t: String) {
+            val cb = fetchTextCbs.remove(id) ?: return
+            main.post { cb(t.ifEmpty { null }) }
+        }
+        @android.webkit.JavascriptInterface
+        fun fail(id: String) {
+            fetchTextCbs.remove(id)?.let { cb -> main.post { cb(null) } }
+            fetchByteCbs.remove(id)?.let { cb -> main.post { cb(null) } }
+            fetchByteFiles.remove(id)?.let { try { it.second.close() } catch (e: Exception) {} }
+        }
+        @android.webkit.JavascriptInterface
+        fun bytesChunk(id: String, b64: String) {
+            val pair = fetchByteFiles[id] ?: return
+            try { pair.second.write(android.util.Base64.decode(b64, android.util.Base64.DEFAULT)) }
+            catch (e: Exception) { RunLog.w("文件卡", "取字节分片写失败:" + e.javaClass.simpleName) }
+        }
+        @android.webkit.JavascriptInterface
+        fun bytesEnd(id: String) {
+            val pair = fetchByteFiles.remove(id)
+            try { pair?.second?.close() } catch (e: Exception) {}
+            val cb = fetchByteCbs.remove(id) ?: return
+            val f = pair?.first
+            main.post { cb(if (f != null && f.length() > 0) f else null) }
         }
     }
 
-    /** s209 通用取字节给全类型预览/缩略图:同源fetch带登录态,缓存私有preview/,32MB封顶。 */
+    private fun mimeFor(name: String): String =
+        android.webkit.MimeTypeMap.getSingleton()
+            .getMimeTypeFromExtension(name.substringAfterLast('.', "").lowercase())
+            ?: if (name.endsWith(".md", true) || name.endsWith(".markdown", true))
+                "text/markdown" else "application/octet-stream"
+
+    private fun shareLocalFile(name: String, src: java.io.File) {
+        Thread {
+            try {
+                val dir = java.io.File(ctx.filesDir, "shared").apply { mkdirs() }
+                val safe = name.replace(Regex("[^\\w.\\-\\u4e00-\\u9fff ]"), "_")
+                val f = java.io.File(dir, safe)
+                if (src.absolutePath != f.absolutePath) src.copyTo(f, overwrite = true)
+                val uri = LogFileProvider.sharedUriFor(safe)
+                val send = android.content.Intent(android.content.Intent.ACTION_SEND).apply {
+                    type = mimeFor(safe)
+                    putExtra(android.content.Intent.EXTRA_STREAM, uri)
+                    addFlags(android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                }
+                main.post {
+                    ctx.startActivity(android.content.Intent.createChooser(send, "共享到其他软件打开")
+                        .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK))
+                }
+            } catch (e: Exception) {
+                main.post { android.widget.Toast.makeText(ctx,
+                    "共享失败:" + e.message, android.widget.Toast.LENGTH_LONG).show() }
+            }
+        }.apply { isDaemon = true; start() }
+    }
+
+    /** s205:共享到其他软件打开。s232:正文在手直接共享正文;
+     *  无地址无正文点网页卡兜底;有地址桥回传取字节。 */
+    fun shareFile(name: String, url: String, text: String = "", msgId: String = "") {
+        if (text.isNotBlank()) {
+            main.post { android.widget.Toast.makeText(ctx,
+                "正在准备「" + name + "」…", android.widget.Toast.LENGTH_SHORT).show() }
+            Thread {
+                val dir = java.io.File(ctx.filesDir, "shared").apply { mkdirs() }
+                val safe = name.replace(Regex("[^\\w.\\-\\u4e00-\\u9fff ]"), "_")
+                val f = java.io.File(dir, safe)
+                f.writeText(text, Charsets.UTF_8)
+                shareLocalFile(name, f)
+            }.apply { isDaemon = true; start() }
+            return
+        }
+        if (url.startsWith("card://")) {
+            clickWebCard(name, msgId) { ok ->
+                if (!ok) main.post { android.widget.Toast.makeText(ctx,
+                    "这张卡网页没给地址,正文也没取到,共享不了;到网页端长按它能下载",
+                    android.widget.Toast.LENGTH_LONG).show() }
+            }
+            return
+        }
+        main.post { android.widget.Toast.makeText(ctx,
+            "正在准备「" + name + "」…", android.widget.Toast.LENGTH_SHORT).show() }
+        fetchFileBytes(name, url) { file ->
+            if (file == null) main.post { android.widget.Toast.makeText(ctx,
+                "共享没取到文件,点下载钮可直接下载", android.widget.Toast.LENGTH_SHORT).show() }
+            else shareLocalFile(name, file)
+        }
+    }
+
+    /** s209 通用取字节给全类型预览/缩略图:同源fetch带登录态,缓存私有preview/,32MB封顶。
+     *  s232:分片经MuseFetch桥回传,不再靠Promise返回值(那是{})。 */
     fun fetchFileBytes(name: String, url: String, capBytes: Int = 33554432,
                        cb: (java.io.File?) -> Unit) {
+        if (url.startsWith("card://") || url.isBlank()) { cb(null); return }
         main.post {
             val wv = web ?: run { cb(null); return@post }
             val dir = java.io.File(ctx.filesDir, "preview").apply { mkdirs() }
             val safe = name.replace(Regex("[^\\w.\\-\\u4e00-\\u9fff ]"), "_")
             val cache = java.io.File(dir, Integer.toHexString(url.hashCode()) + "-" + safe)
             if (cache.exists() && cache.length() > 0) { cb(cache); return@post }
+            val id = "b" + fetchSeq.incrementAndGet()
+            fetchByteCbs[id] = cb
+            try { fetchByteFiles[id] = cache to java.io.FileOutputStream(cache) }
+            catch (e: Exception) { fetchByteCbs.remove(id); cb(null); return@post }
+            main.postDelayed({
+                if (fetchByteCbs.remove(id) != null) {
+                    fetchByteFiles.remove(id)?.let { try { it.second.close() } catch (e: Exception) {} }
+                    RunLog.w("文件卡", "取字节超时 id=" + id)
+                    cb(null)
+                }
+            }, 60000)
             val js = "(async()=>{try{var r=await fetch(" + org.json.JSONObject.quote(url) +
-                ",{credentials:'include'});if(!r.ok)return '';var b=await r.arrayBuffer();" +
-                "if(b.byteLength>" + capBytes + ")return 'TOOBIG';var u=new Uint8Array(b),o='';" +
-                "for(var i=0;i<u.length;i+=32768)o+=String.fromCharCode.apply(null,u.subarray(i,i+32768));" +
-                "return btoa(o);}catch(e){return '';}})()"
-            wv.evaluateJavascript(js) { v ->
-                val t = try { org.json.JSONArray("[" + (v ?: "null") + "]").optString(0) }
-                    catch (e: Exception) { "" }
-                if (t.isEmpty() || t == "TOOBIG") { cb(null); return@evaluateJavascript }
-                Thread {
-                    try {
-                        cache.writeBytes(android.util.Base64.decode(t, android.util.Base64.DEFAULT))
-                        main.post { cb(if (cache.length() > 0) cache else null) }
-                    } catch (e: Exception) { main.post { cb(null) } }
-                }.apply { isDaemon = true; start() }
-            }
+                ",{credentials:'include'});if(!r.ok)throw 0;var b=await r.arrayBuffer();" +
+                "if(b.byteLength>" + capBytes + ")throw 0;var u=new Uint8Array(b);" +
+                "for(var i=0;i<u.length;i+=393216){var s='';" +
+                "for(var j=i;j<Math.min(i+393216,u.length);j+=32768)" +
+                "s+=String.fromCharCode.apply(null,u.subarray(j,Math.min(j+32768,u.length)));" +
+                "window.MuseFetch.bytesChunk(" + org.json.JSONObject.quote(id) + ",btoa(s));}" +
+                "window.MuseFetch.bytesEnd(" + org.json.JSONObject.quote(id) +
+                ");}catch(e){try{window.MuseFetch.fail(" + org.json.JSONObject.quote(id) + ");}catch(_){}}})()"
+            wv.evaluateJavascript(js, null)
         }
     }
 
     fun fetchFileText(url: String, cb: (String?) -> Unit) {
+        if (url.startsWith("card://") || url.isBlank()) { cb(null); return }
         main.post {
-            val wv = web
-            if (wv == null) { cb(null); return@post }
+            val wv = web ?: run { cb(null); return@post }
+            val id = "t" + fetchSeq.incrementAndGet()
+            fetchTextCbs[id] = cb
+            main.postDelayed({
+                if (fetchTextCbs.remove(id) != null) {
+                    RunLog.w("文件卡", "取正文超时 id=" + id); cb(null) }
+            }, 30000)
             val js = "(async()=>{try{var r=await fetch(" + org.json.JSONObject.quote(url) +
-                ",{credentials:'include'});if(!r.ok)return '';var ct=(r.headers.get('content-type')||'');if(/text.html/i.test(ct)&&!/markdown|text.plain|octet-stream/i.test(ct))return '';var t=await r.text();if(/^\\s*<!doctype html/i.test(t))return '';return t.slice(0,524288);}catch(e){return '';}})()"
+                ",{credentials:'include'});if(!r.ok)throw 0;" +
+                "var ct=(r.headers.get('content-type')||'');" +
+                "if(/text.html/i.test(ct)&&!/markdown|text.plain|octet-stream/i.test(ct))throw 0;" +
+                "var t=await r.text();if(/^\\s*<!doctype html/i.test(t))throw 0;" +
+                "window.MuseFetch.text(" + org.json.JSONObject.quote(id) +
+                ",t.slice(0,524288));}catch(e){try{window.MuseFetch.fail(" +
+                org.json.JSONObject.quote(id) + ");}catch(_){}}})()"
+            wv.evaluateJavascript(js, null)
+        }
+    }
+
+    /** s232 无地址无正文的真兜底:点网页端卡面,再点下载菜单项,
+     *  页面触发的下载由DownloadListener拦截并用真名落盘。 */
+    fun clickWebCard(name: String, msgId: String, done: (Boolean) -> Unit) {
+        main.post {
+            val wv = web ?: run { done(false); return@post }
+            WebDownload.expectName(name)
+            android.widget.Toast.makeText(ctx,
+                "网页没给地址,我点开网页卡帮你下「" + name + "」…",
+                android.widget.Toast.LENGTH_SHORT).show()
+            val stem = name.substringBeforeLast('.')
+            val js = "(function(){try{" +
+                "var mid=" + org.json.JSONObject.quote(msgId) + ";" +
+                "var stem=" + org.json.JSONObject.quote(stem) + ";" +
+                "var scope=document;" +
+                "if(mid){var m=document.querySelector('[data-message-id=\"'+mid.replace(/\"/g,'')+'\"]');" +
+                "if(m)scope=m;}" +
+                "var btns=scope.querySelectorAll('button,[role=button],a[href]');" +
+                "var best=null,bestLen=1e18;" +
+                "for(var i=0;i<btns.length;i++){var t=(btns[i].innerText||btns[i].textContent||'').trim();" +
+                "if(t.length>300)continue;" +
+                "if((stem&&t.indexOf(stem)>=0)||/\\b(MD|MARKDOWN|PDF|DOCX?|XLSX?|PPTX?|TXT|CSV|JSON|ZIP)\\b/i.test(t))" +
+                "{if(t.length<bestLen){bestLen=t.length;best=btns[i];}}}" +
+                "if(!best)return 'nocard';" +
+                "best.click();" +
+                "setTimeout(function(){try{var items=document.querySelectorAll('button,[role=menuitem],[role=button],a');" +
+                "for(var j=0;j<items.length;j++){var tx=(items[j].innerText||items[j].textContent||'').trim();" +
+                "if(/下载为\\s*Markdown|Download as Markdown/i.test(tx)){items[j].click();return;}}" +
+                "for(var k=0;k<items.length;k++){var ty=(items[k].innerText||items[k].textContent||'').trim();" +
+                "if(/^(下载|Download)$/i.test(ty)){items[k].click();return;}}}catch(e){}},900);" +
+                "return 'clicked';}catch(e){return 'err';}})()"
             wv.evaluateJavascript(js) { v ->
-                val t = try { org.json.JSONArray("[" + (v ?: "null") + "]").optString(0) }
+                val r = try { org.json.JSONArray("[" + (v ?: "null") + "]").optString(0) }
                     catch (e: Exception) { "" }
-                cb(t.ifEmpty { null })
+                RunLog.i("文件卡", "点网页卡兜底 结果=" + r + " nameLen=" + name.length)
+                done(r == "clicked")
             }
         }
     }
 
-    fun downloadFile(name: String, url: String) {
-        if (url.startsWith("card://")) { main.post {
-            android.widget.Toast.makeText(ctx,
-                "这张卡网页没给地址,暂时下不了,到网页端点它能预览",
-                android.widget.Toast.LENGTH_LONG).show() }; return }
+    fun downloadFile(name: String, url: String, text: String = "", msgId: String = "") {
+        // s232:正文在手按真名落Download,不再toast死路
+        if (text.isNotBlank()) {
+            WebDownload.saveBytes(ctx, name, text.toByteArray(Charsets.UTF_8), mimeFor(name))
+            return
+        }
+        if (url.startsWith("card://")) {
+            clickWebCard(name, msgId) { ok ->
+                if (!ok) main.post { android.widget.Toast.makeText(ctx,
+                    "这张卡网页没给地址,正文也没取到,暂时下不了;到网页端长按它能下载",
+                    android.widget.Toast.LENGTH_LONG).show() }
+            }
+            return
+        }
         main.post {
             val wv = web
             if (wv == null) {
@@ -761,6 +875,7 @@ class WebCapsule private constructor(c: Context) {
             } else WebDownload.download(ctx, wv, url, name)
         }
     }
+
 
     fun retryNow() {
         main.post {
@@ -2592,7 +2707,8 @@ class WebCapsule private constructor(c: Context) {
                     val nm = o?.optString("name") ?: ""
                     (o?.optString("kind")?.ifEmpty { "-" } ?: "-") + "/" +
                         if (ChatStreamView.WebFile.isHashy(nm)) "hash" else "real" +
-                        "/len" + nm.length
+                        "/len" + nm.length +
+                        "/text" + (o?.optString("text")?.length ?: 0)
                 }
                 RunLog.i("文件卡", "上报 " + arr.length() + " 个 " + shapes.joinToString(","))
             } catch (ignored: Exception) {}
