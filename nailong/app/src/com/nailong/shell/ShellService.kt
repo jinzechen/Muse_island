@@ -68,6 +68,7 @@ class ShellService : Service() {
     private val animTick = object : Runnable {
         override fun run() {
             FocusNotif.refreshFrame(this@ShellService)
+            callAudioTransition()   // s252 通话进出统一状态机，1 秒内发现
             publish()   // 主页的录音格靠这份快照，通话占麦要几秒内看得出来
             // 帧/文字本来事件推送(postOfficial/postCallFrame->listener),动画drawable自己走RenderThread;
             // 这个tick只是兜底,300ms常刷纯唤醒主线程。通话1s/空闲3s,看得见的帧率不变。
@@ -79,6 +80,7 @@ class ShellService : Service() {
             writeStatus()
             Uploader.purgeOld(this@ShellService, 55_000, recorder?.currentSegment ?: "")
             reclaimAssistant()
+            callAudioReconcile()   // s252 兜底对账：该录没录就补，不靠散落发送
             SelfHeal.ensureAll(this@ShellService, "状态tick")   // 查便宜,修有冷却
             handler.postDelayed(this, 10_000)
         }
@@ -172,6 +174,7 @@ class ShellService : Service() {
                             IslandGate.setLockHidden(false, "USER_PRESENT")
                             RunLog.i("锁屏", "解锁了,岛恢复,队列接着发")
                             SendQueue.kick("user-present")
+                            scheduleAssistantReconcile("解锁")   // s252 学 onUserUnlocking
                         }
                     }
                 }
@@ -183,6 +186,61 @@ class ShellService : Service() {
             unlockReceiver = recv
             if (LockGate.isKeyguardShowing(this)) IslandGate.setLockHidden(true, "守护起来时已锁屏")
         } catch (e: Exception) { Log.w(TAG, "lock receiver", e) }
+        // s252 助理对账事件触发：三键任一变化就排梯度复查（学 XGoogle
+        // 三事件触发的 App 层等价物；我们自己写回也会触发，梯度里
+        // plan=NONE 就安静，不打架）。解锁/守护起来同样排梯度。
+        try {
+            val obs = object : android.database.ContentObserver(handler) {
+                override fun onChange(selfChange: Boolean, uri: android.net.Uri?) {
+                    scheduleAssistantReconcile("助理键变化")
+                }
+            }
+            assistantObserver = obs
+            for (key in listOf(AssistantReclaim.KEY_ASSISTANT, AssistantReclaim.KEY_VOICE,
+                    AssistantReclaim.KEY_RECOGNITION)) {
+                contentResolver.registerContentObserver(
+                    Settings.Secure.getUriFor(key), false, obs)
+            }
+        } catch (e: Exception) { Log.w(TAG, "assistant observer", e) }
+        scheduleAssistantReconcile("守护起来")
+        // s252 通话音频路由信号：模式/SCO/设备变化只记日志并重置
+        // 恢复计时，绝不直接抢麦（学 XGoogle 多路信号进保护态）。
+        try {
+            val am = getSystemService(Context.AUDIO_SERVICE) as android.media.AudioManager
+            if (Build.VERSION.SDK_INT >= 31) {
+                val l = android.media.AudioManager.OnModeChangedListener { mode ->
+                    RunLog.i("通话", "音频模式变了 mode=" + mode +
+                        " 通话=" + FocusNotif.inCallNow + "，恢复计时重置")
+                    if (!FocusNotif.inCallNow) scheduleCallAudioReload("音频模式变化", 0)
+                }
+                modeListener = l; am.addOnModeChangedListener(mainExecutor, l)
+            }
+            val devCb = object : android.media.AudioDeviceCallback() {
+                override fun onAudioDevicesAdded(added: Array<out android.media.AudioDeviceInfo>?) {
+                    RunLog.i("通话", "音频设备接入 " + (added?.size ?: 0) +
+                        " 个，通话=" + FocusNotif.inCallNow + "，不抢麦")
+                    if (!FocusNotif.inCallNow) scheduleCallAudioReload("音频设备接入", 0)
+                }
+                override fun onAudioDevicesRemoved(removed: Array<out android.media.AudioDeviceInfo>?) {
+                    RunLog.i("通话", "音频设备拔出 " + (removed?.size ?: 0) +
+                        " 个，通话=" + FocusNotif.inCallNow + "，不抢麦")
+                    if (!FocusNotif.inCallNow) scheduleCallAudioReload("音频设备拔出", 0)
+                }
+            }
+            audioDeviceCallback = devCb; am.registerAudioDeviceCallback(devCb, handler)
+            val scoRecv = object : BroadcastReceiver() {
+                override fun onReceive(c: Context?, i: Intent?) {
+                    val state = i?.getIntExtra(
+                        android.media.AudioManager.EXTRA_SCO_AUDIO_STATE, -1)
+                    RunLog.i("通话", "蓝牙 SCO 状态=" + state +
+                        " 通话=" + FocusNotif.inCallNow + "，不抢麦")
+                    if (!FocusNotif.inCallNow) scheduleCallAudioReload("蓝牙SCO变化", 0)
+                }
+            }
+            scoReceiver = scoRecv
+            registerReceiver(scoRecv, IntentFilter(
+                android.media.AudioManager.ACTION_SCO_AUDIO_STATE_UPDATED))
+        } catch (e: Exception) { Log.w(TAG, "audio route listeners", e) }
         publish()
     }
 
@@ -264,16 +322,38 @@ class ShellService : Service() {
     @Volatile private var assistantLastWriteAt = 0L
     @Volatile private var assistantHoldUntil = 0L
     @Volatile private var assistantLastNote = ""
+    private var assistantObserver: android.database.ContentObserver? = null
+    private var reconcileToken: Any? = null
+    private var modeListener: android.media.AudioManager.OnModeChangedListener? = null
+    private var audioDeviceCallback: android.media.AudioDeviceCallback? = null
+    private var scoReceiver: BroadcastReceiver? = null
+
+    /**
+     * s252 梯度对账（学 XGoogle scheduleAssistantRoleReconciliation
+     * 的行为：旧梯度整组作废，1/5/15/30 秒四档复查；AGPL 只学逻辑）。
+     * 事件来源：助理键变化、解锁、守护起来。tick 的 10 秒查保留兜底。
+     */
+    private fun scheduleAssistantReconcile(why: String) {
+        val token = Any(); reconcileToken = token
+        handler.removeCallbacksAndMessages(token)
+        for (delay in AssistantReclaim.RECONCILE_DELAYS_MS) {
+            handler.postDelayed({
+                if (reconcileToken === token) reclaimAssistant()
+            }, token, delay)
+        }
+        Log.i(TAG, "assistant reconcile scheduled: " + why)
+    }
 
     /**
      * Maple 会自动抢回默认助理，软重启还会单独把
-     * voice_interaction_service 冲回小爱。旧版只看 assistant，
-     * 它还是奶龙就不动手，后半截一直分叉没人补。现在两个都看，
-     * 规矩在 [AssistantReclaim]，带桩测。状态没变就安静，不每
-     * 十秒刷日志；真动手那次把写前、写后回读都记全。
+     * voice_interaction_service 冲回小爱。现在三键都看（识别键
+     * 非空指别家才算分叉），只写分叉的键，规矩在
+     * [AssistantReclaim]。状态没变就安静；真动手把写前写后记全。
      *
-     * 边界明说：这段分不清系统冲的、Maple 抢的和用户亲手换的。
-     * 用户想换回小爱，得先停奶龙守护，守护停了这里就不跑了。
+     * s252 亲手改边界：两键整齐改指同一别家且设置页刚在前台，
+     * 判用户亲手改，让行 24 小时不抢（持久化，重启不丢）；后台
+     * 被抢没有设置页证据，照常梯度写回。让行期内用户在设置里
+     * 选回奶龙，对账见 NONE 自动清让行。
      */
     private fun reclaimAssistant() {
         fun read(key: String): Pair<String?, Boolean> = try {
@@ -288,38 +368,66 @@ class ShellService : Service() {
             val now = System.currentTimeMillis()
             val (assistant, aFailed) = read(AssistantReclaim.KEY_ASSISTANT)
             val (voice, vFailed) = read(AssistantReclaim.KEY_VOICE)
-            val plan = AssistantReclaim.plan(assistant, voice, aFailed || vFailed,
-                now, assistantLastWriteAt, assistantHoldUntil)
+            val (recognition, rFailed) = read(AssistantReclaim.KEY_RECOGNITION)
+            val yieldUntil = AppPrefs.assistantYieldUntil(this)
+            val plan = AssistantReclaim.plan(assistant, voice, aFailed || vFailed || rFailed,
+                now, assistantLastWriteAt, assistantHoldUntil,
+                recognition = recognition, manualYieldUntil = yieldUntil,
+                settingsForeground = NailongAccessibilityService
+                    .settingsRecentlyForeground(now))
+            val state = " | assistant=" + (assistant ?: "空") +
+                " voice_interaction_service=" + (voice ?: "空") +
+                " voice_recognition_service=" + (recognition ?: "空")
             when (plan.action) {
-                AssistantReclaim.Action.NONE -> assistantLastNote = ""
+                AssistantReclaim.Action.NONE -> {
+                    assistantLastNote = ""
+                    if (yieldUntil > 0) AppPrefs.setAssistantYieldUntil(this, 0L)
+                }
                 AssistantReclaim.Action.NO_WRITE, AssistantReclaim.Action.WAIT ->
-                    note(plan.reason + " | assistant=" + (assistant ?: "空") +
-                        " voice_interaction_service=" + (voice ?: "空"))
+                    note(plan.reason + state)
+                AssistantReclaim.Action.YIELD_MANUAL -> {
+                    if (now >= yieldUntil) {
+                        AppPrefs.setAssistantYieldUntil(this,
+                            now + AssistantReclaim.MANUAL_YIELD_MS)
+                        note(plan.reason + state +
+                            " | 让行已记下，24 小时内不抢；选回奶龙即自动解除")
+                    } else note(plan.reason + state)
+                }
                 AssistantReclaim.Action.HOLD_OFF -> {
                     assistantHoldUntil = now + AssistantReclaim.HOLD_OFF_MS
-                    note(plan.reason + " | assistant=" + (assistant ?: "空") +
-                        " voice_interaction_service=" + (voice ?: "空"))
+                    note(plan.reason + state)
                 }
                 AssistantReclaim.Action.WRITE -> {
-                    val okA = Settings.Secure.putString(contentResolver,
-                        AssistantReclaim.KEY_ASSISTANT, AssistantReclaim.ME)
-                    val okV = Settings.Secure.putString(contentResolver,
-                        AssistantReclaim.KEY_VOICE, AssistantReclaim.ME)
+                    // 只写分叉的键（学 XGoogle 只写不一致的键）
+                    val writes = mutableListOf<String>()
+                    if (AssistantReclaim.KEY_ASSISTANT in plan.diverged) writes.add(
+                        "assistant=" + Settings.Secure.putString(contentResolver,
+                            AssistantReclaim.KEY_ASSISTANT, AssistantReclaim.ME))
+                    if (AssistantReclaim.KEY_VOICE in plan.diverged) writes.add(
+                        "voice=" + Settings.Secure.putString(contentResolver,
+                            AssistantReclaim.KEY_VOICE, AssistantReclaim.ME))
+                    val wroteRecognition =
+                        AssistantReclaim.KEY_RECOGNITION in plan.diverged
+                    if (wroteRecognition) writes.add(
+                        "recognition=" + Settings.Secure.putString(contentResolver,
+                            AssistantReclaim.KEY_RECOGNITION,
+                            AssistantReclaim.ME_RECOGNITION))
                     assistantLastWriteAt = now
                     val (rbA, rbAFailed) = read(AssistantReclaim.KEY_ASSISTANT)
                     val (rbV, rbVFailed) = read(AssistantReclaim.KEY_VOICE)
-                    val accepted = AssistantReclaim.verify(rbA, rbV, rbAFailed || rbVFailed)
-                    val line = plan.reason +
-                        " | 写前 assistant=" + (assistant ?: "空") +
-                        " voice_interaction_service=" + (voice ?: "空") +
-                        " | putString=" + okA + "/" + okV +
+                    val (rbR, rbRFailed) = read(AssistantReclaim.KEY_RECOGNITION)
+                    val accepted = AssistantReclaim.verify(rbA, rbV,
+                        rbAFailed || rbVFailed || rbRFailed,
+                        recognition = rbR, wroteRecognition = wroteRecognition)
+                    val line = plan.reason + " | 写前" + state +
+                        " | putString " + writes.joinToString("/") +
                         " | 写后回读 assistant=" + (rbA ?: "空") +
-                        " voice_interaction_service=" + (rbV ?: "空")
+                        " voice_interaction_service=" + (rbV ?: "空") +
+                        " voice_recognition_service=" + (rbR ?: "空")
                     if (accepted) {
                         Log.i(TAG, "assistant reclaimed: " + plan.diverged)
                         WakeRouter.repairBinding(this, "守护写回助理键后主动重绑")
-                        note(line + " | 系统认了，两个都指奶龙。" +
-                            "想换回小爱先停奶龙守护，不然这里十秒内会写回来", warn = false)
+                        note(line + " | 系统认了，助理指回奶龙", warn = false)
                     } else {
                         assistantHoldUntil = now + AssistantReclaim.HOLD_OFF_MS
                         note(line + " | 回读不一致，系统没认，我停手十分钟不打架")
@@ -329,11 +437,91 @@ class ShellService : Service() {
         } catch (e: Exception) { Log.w(TAG, "reclaimAssistant", e) }
     }
 
+    // ---- s252 通话音频保护：卸载-延迟重载-退避，收口一处 ----
+    @Volatile private var callAudioInCall = false
+    @Volatile private var callAudioYielded = false
+    private var callAudioReloadToken: Any? = null
+    @Volatile private var callAudioReloadGen = 0
+
+    /** 通话进出边沿（animTick 每 1-3 秒查）：进通话停守护录音让麦，
+     *  出通话排延迟恢复。不再靠各处散落发 ACTION_START。 */
+    private fun callAudioTransition() {
+        val inCall = FocusNotif.inCallNow
+        if (inCall == callAudioInCall) return
+        callAudioInCall = inCall
+        if (inCall) {
+            callAudioReloadGen++   // 作废排队中的恢复，别跟通话抢麦
+            callAudioReloadToken?.let { handler.removeCallbacksAndMessages(it) }
+            if (recorder?.isRunning() == true) {
+                recorder?.stop(); callAudioYielded = true
+                RunLog.i("通话", "通话开始，守护录音卸载让麦（通话保护）")
+            }
+        } else {
+            RunLog.i("通话", "通话结束，守护录音 " +
+                CallAudioGuard.RELOAD_DELAY_MS + "ms 后恢复（通话保护）")
+            scheduleCallAudioReload("通话结束", 0)
+        }
+        publish()
+    }
+
+    private fun scheduleCallAudioReload(why: String, attempt: Int) {
+        val gen = ++callAudioReloadGen
+        val token = Any(); callAudioReloadToken = token
+        handler.removeCallbacksAndMessages(token)
+        val delay = if (attempt <= 0) CallAudioGuard.RELOAD_DELAY_MS
+            else CallAudioGuard.retryDelayMs(attempt - 1)
+        handler.postDelayed({
+            if (gen != callAudioReloadGen) return@postDelayed   // 过期恢复作废
+            val otherRec = try {
+                (getSystemService(Context.AUDIO_SERVICE) as android.media.AudioManager)
+                    .activeRecordingConfigurations.any {
+                        recUid(it) != android.os.Process.myUid() }
+            } catch (e: Exception) { false }
+            val (verdict, reason) = CallAudioGuard.reloadVerdict(attempt,
+                inCall = FocusNotif.inCallNow, callIntent = NailongPhase.callIntent,
+                userPaused = userPaused || paused,
+                hasPermission = hasRecordPermission(),
+                imeUp = ImeWatch.anyImeWindow, otherRecording = otherRec)
+            when (verdict) {
+                CallAudioGuard.ReloadVerdict.RELOAD -> {
+                    recorder?.start(); callAudioYielded = false
+                    RunLog.i("通话", "守护录音已恢复（" + why + "）| " + reason)
+                    publish()
+                }
+                CallAudioGuard.ReloadVerdict.RETRY -> {
+                    RunLog.i("通话", "守护录音恢复推迟（" + why + "）| " + reason)
+                    scheduleCallAudioReload(why, attempt + 1)
+                }
+                CallAudioGuard.ReloadVerdict.GIVE_UP ->
+                    RunLog.i("通话", "守护录音本轮不恢复（" + why + "）| " + reason)
+            }
+        }, token, delay)
+    }
+
+    /** 状态 tick 兜底对账：不在通话、没暂停、有权限、输入法不在、
+     *  别人没在录、守护录音却没跑——补启动。漏发恢复发送不再假死。 */
+    private fun callAudioReconcile() {
+        if (FocusNotif.inCallNow || NailongPhase.callIntent) return
+        if (userPaused || paused || !hasRecordPermission()) return
+        if (recorder?.isRunning() == true) return
+        if (ImeWatch.anyImeWindow) return
+        val otherRec = try {
+            (getSystemService(Context.AUDIO_SERVICE) as android.media.AudioManager)
+                .activeRecordingConfigurations.any {
+                    recUid(it) != android.os.Process.myUid() }
+        } catch (e: Exception) { false }
+        if (otherRec) return
+        recorder?.start(); callAudioYielded = false
+        RunLog.i("通话", "状态对账：守护录音该录没录，已补启动")
+        publish()
+    }
+
     fun statusLine(): String = publish().line()
 
     /** 把当前实情整份发出去。动作处理完、状态 tick、销毁都调，不靠谁记得。 */
     private fun publish(running: Boolean = true): GuardSnapshot {
-        val snap = GuardSnapshot(running, paused, recorder?.isRunning() == true,
+        // s252 recording 认真持麦，不认 running 旗（让麦等待不假活）
+        val snap = GuardSnapshot(running, paused, recorder?.isHoldingMic() == true,
             recorder?.lastError == true, hasRecordPermission(),
             FocusNotif.inCallNow, System.currentTimeMillis())
         GuardState.snapshot = snap
@@ -377,6 +565,15 @@ class ShellService : Service() {
         try { recCallback?.let { (getSystemService(Context.AUDIO_SERVICE)
             as android.media.AudioManager).unregisterAudioRecordingCallback(it) } } catch (ignored: Exception) {}
         imeListener?.let { ImeWatch.listeners.remove(it) }
+        try { assistantObserver?.let { contentResolver.unregisterContentObserver(it) } }
+        catch (ignored: Exception) {}
+        try { scoReceiver?.let { unregisterReceiver(it) } } catch (ignored: Exception) {}
+        try {
+            val am = getSystemService(Context.AUDIO_SERVICE) as android.media.AudioManager
+            if (Build.VERSION.SDK_INT >= 31) modeListener?.let {
+                am.removeOnModeChangedListener(it) }
+            audioDeviceCallback?.let { am.unregisterAudioDeviceCallback(it) }
+        } catch (ignored: Exception) {}
         unlockReceiver = null
         RunLog.w("系统", "守护服务被销毁了，看门狗到点会把我拉回来")
         RunLog.flushSync()

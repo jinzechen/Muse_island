@@ -158,26 +158,68 @@ object RestoreGate {
 object AssistantReclaim {
     const val ME = "com.nailong.shell/com.nailong.shell.NailongVoiceInteractionService"
     private const val ME_SHORT = "com.nailong.shell/.NailongVoiceInteractionService"
+    const val ME_RECOGNITION = "com.nailong.shell/com.nailong.shell.NailongRecognitionService"
+    private const val ME_RECOGNITION_SHORT = "com.nailong.shell/.NailongRecognitionService"
     const val KEY_ASSISTANT = "assistant"
     const val KEY_VOICE = "voice_interaction_service"
+    const val KEY_RECOGNITION = "voice_recognition_service"
     const val FIGHT_WINDOW_MS = 60_000L
     const val HOLD_OFF_MS = 10 * 60_000L
+    /** s252 梯度对账（学 XGoogle 行为参数，AGPL 只学逻辑）：事件后四档复查。 */
+    val RECONCILE_DELAYS_MS = longArrayOf(1_000L, 5_000L, 15_000L, 30_000L)
+    /** 亲手改让行时长：设置页前台整齐改指别家，24 小时不抢（待用户确认）。 */
+    const val MANUAL_YIELD_MS = 24 * 60 * 60_000L
 
-    enum class Action { NONE, WRITE, WAIT, HOLD_OFF, NO_WRITE }
+    enum class Action { NONE, WRITE, WAIT, HOLD_OFF, NO_WRITE, YIELD_MANUAL }
 
     /** [diverged] 哪几个 key 不指奶龙；[reason] 是给日志的人话。 */
     data class Plan(val action: Action, val diverged: List<String>, val reason: String)
 
     fun isMine(value: String?): Boolean = value == ME || value == ME_SHORT
 
+    fun isMineRecognition(value: String?): Boolean =
+        value == ME_RECOGNITION || value == ME_RECOGNITION_SHORT
+
+    /** 组件串的包名部分；空/格式不对返回空。 */
+    fun pkgOf(value: String?): String =
+        value?.substringBefore('/')?.trim().orEmpty()
+
+    /**
+     * 亲手改的判定（s252）：assistant 与 voice 两键整齐地一起改指
+     * 同一别家包——这是系统设置页切换助理的形态；单键漂移、改空、
+     * 两键指两家，都是系统冲/Maple 抢的形态，不让行。调用方还要
+     * 叠加「设置页在前台」证据才算亲手改，这里只判形态。
+     */
+    fun coherentOtherSwitch(assistant: String?, voice: String?): String? {
+        if (isMine(assistant) || isMine(voice)) return null
+        val pa = pkgOf(assistant); val pv = pkgOf(voice)
+        if (pa.isEmpty() || pv.isEmpty() || pa != pv) return null
+        if (pa == "com.nailong.shell") return null
+        return pa
+    }
+
     fun plan(assistant: String?, voice: String?, readFailed: Boolean = false,
-             now: Long = 0L, lastWriteAt: Long = 0L, holdUntil: Long = 0L): Plan {
+             now: Long = 0L, lastWriteAt: Long = 0L, holdUntil: Long = 0L,
+             recognition: String? = null, manualYieldUntil: Long = 0L,
+             settingsForeground: Boolean = false): Plan {
         if (readFailed) return Plan(Action.NO_WRITE, emptyList(),
             "助理设置读失败了，读不到原文就不写")
         val diverged = mutableListOf<String>()
         if (!isMine(assistant)) diverged.add(KEY_ASSISTANT)
         if (!isMine(voice)) diverged.add(KEY_VOICE)
-        if (diverged.isEmpty()) return Plan(Action.NONE, diverged, "两个助理设置都指奶龙")
+        // 识别键空值不算分叉：系统可由 voice 服务 xml 推导，HyperOS
+        // 可能常态为空，硬写只会触发无谓打架；非空指别家才算。
+        if (!recognition.isNullOrBlank() && !isMineRecognition(recognition))
+            diverged.add(KEY_RECOGNITION)
+        if (diverged.isEmpty()) return Plan(Action.NONE, diverged, "助理设置都指奶龙")
+        // 亲手改让行：已在让行期内不抢；新发现整齐改指别家且设置页
+        // 在前台，判亲手改开始让行。后台被抢没有设置页证据，照写回。
+        if (now < manualYieldUntil) return Plan(Action.YIELD_MANUAL, diverged,
+            "助理已被亲手改指别家，让行期内不抢（想换回奶龙在设置里选回，或等让行到期）")
+        val other = coherentOtherSwitch(assistant, voice)
+        if (other != null && settingsForeground)
+            return Plan(Action.YIELD_MANUAL, diverged,
+                "两键整齐改指 " + other + " 且设置页在前台，判亲手改，让行 24 小时不抢")
         if (now < holdUntil) return Plan(Action.WAIT, diverged,
             "助理设置分叉了(" + diverged.joinToString(",") + ")，但还在停手期，不跟系统打架")
         if (lastWriteAt > 0 && now - lastWriteAt < FIGHT_WINDOW_MS)
@@ -185,12 +227,53 @@ object AssistantReclaim {
                 "刚写回一分钟内助理设置又分叉(" + diverged.joinToString(",") +
                     ")，有人在明确拒绝，停手十分钟")
         return Plan(Action.WRITE, diverged,
-            "助理设置分叉：" + diverged.joinToString(",") + " 不指奶龙，两个都写回")
+            "助理设置分叉：" + diverged.joinToString(",") + " 不指奶龙，只写回分叉的键")
     }
 
-    /** 写后回读两个都得指奶龙；读失败或任何一个对不上，都算系统没认。 */
-    fun verify(assistant: String?, voice: String?, readFailed: Boolean = false): Boolean =
-        !readFailed && isMine(assistant) && isMine(voice)
+    /** 写后回读：写过的键都得指奶龙；读失败或对不上，都算系统没认。 */
+    fun verify(assistant: String?, voice: String?, readFailed: Boolean = false,
+               recognition: String? = null, wroteRecognition: Boolean = false): Boolean =
+        !readFailed && isMine(assistant) && isMine(voice) &&
+            (!wroteRecognition || isMineRecognition(recognition))
+}
+
+/**
+ * 通话音频保护状态机（s252，学 XGoogle SoundTriggerCallGuard 的
+ * 卸载-延迟重载-退避逻辑，AGPL 只学逻辑干净重写）。奶龙没有 DSP
+ * 模型可卸，等价物是守护录音：通话进停录音让麦（卸载），通话结束
+ * 延迟 1.2 秒恢复（重载），闸门没过 2.5/5 秒退避重试，代次作废
+ * 过期恢复。纯判定在这里，执行在 ShellService。
+ */
+object CallAudioGuard {
+    const val RELOAD_DELAY_MS = 1_200L
+    val RELOAD_RETRY_DELAYS_MS = longArrayOf(2_500L, 5_000L)
+
+    enum class ReloadVerdict { RELOAD, RETRY, GIVE_UP }
+
+    /** 第 [attempt] 次恢复（0=首档延迟后）：闸门全过才恢复。 */
+    fun reloadVerdict(attempt: Int, inCall: Boolean, callIntent: Boolean,
+                      userPaused: Boolean, hasPermission: Boolean,
+                      imeUp: Boolean, otherRecording: Boolean): Pair<ReloadVerdict, String> {
+        val blocked = when {
+            inCall -> "还在通话中"
+            callIntent -> "通话意图还在（拨号/重拨中）"
+            userPaused -> "用户暂停了守护录音"
+            !hasPermission -> "没录音权限"
+            imeUp -> "输入法在场"
+            otherRecording -> "别的 App 在录音"
+            else -> null
+        } ?: return ReloadVerdict.RELOAD to "闸门全过，恢复守护录音"
+        // 用户暂停/没权限不是等一等能好的，不退避重试，状态 tick 兜底
+        if (userPaused || !hasPermission)
+            return ReloadVerdict.GIVE_UP to blocked + "，不退避重试，等状态变化"
+        return if (attempt < RELOAD_RETRY_DELAYS_MS.size)
+            ReloadVerdict.RETRY to blocked + "，" +
+                RELOAD_RETRY_DELAYS_MS[attempt] / 1000.0 + " 秒后重试"
+        else ReloadVerdict.GIVE_UP to blocked + "，退避用完，交给状态 tick 对账"
+    }
+
+    fun retryDelayMs(attempt: Int): Long =
+        RELOAD_RETRY_DELAYS_MS[attempt.coerceIn(0, RELOAD_RETRY_DELAYS_MS.lastIndex)]
 }
 
 /** 页面头像候选的实物证据。JS 侧量全了再报，判定不在 JS 里散着写。 */
@@ -328,6 +411,26 @@ object CallLiveness {
             e.micTracks.none { it == "live" })
             return Verdict.SUSPECT to "麦电平精确为零且没有活轨"
         return Verdict.LIVE to if (pcConnected) "连接在" else "挂断钮在且没硬死证据"
+    }
+}
+
+/**
+ * s255 判死闩。DOM inCall 只认挂断钮可见，是弱信号：页面 UI 陈旧时
+ * pc 全 closed、麦轨全没，挂断钮还在，轮询照样报 inCall=true。
+ * 心跳判死清掉本地状态后不留闩，下一轮弱信号又把状态顶回去，
+ * 约 2.7 秒一轮自激翻面（2026-12-23 18:39–18:59 实测 437 次）。
+ * 判死上闩后陈旧弱信号不再采信；解除三条路：DOM inCall 变 false
+ * （页面真回可拨，调用方解闩）、心跳出现真连接、用户亲手再拨
+ * （调用方解闩）。拨号进行中不抑制，自动重拨的接通信号照常采信。
+ */
+object DeadCallLatch {
+    fun suppress(latchAt: Long, domInCall: Boolean, pcStates: List<String>,
+                 micTracks: List<String>, dialing: Boolean): Boolean {
+        if (latchAt <= 0L || !domInCall || dialing) return false
+        val pcs = pcStates.filter { it.isNotEmpty() && it != "new" }
+        if (pcs.any { it == "connected" }) return false
+        if (pcs.isEmpty() && micTracks.any { it == "live" }) return false
+        return true
     }
 }
 

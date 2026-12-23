@@ -633,6 +633,11 @@ class WebCapsule private constructor(c: Context) {
     @Volatile private var userEndedCall = false
     @Volatile private var zombieRedials = 0   // 连续僵尸自动重拨计数,上限2,假接通不清零
     @Volatile private var liveStableSince = 0L // 心跳真LIVE稳定满10秒才清重拨计数
+    // s255 判死闩:判死后陈旧DOM inCall(挂断钮还在但pc全关)不再采信,
+    // 防状态2.7秒一轮翻面。DOM变false/真连接/亲手再拨才解除。
+    @Volatile private var deadLatchAt = 0L
+    @Volatile private var deadLatchSuppressed = 0
+    @Volatile private var deadLatchLogAt = 0L
 
     private fun callActive(): Boolean =
         callStage == CallStage.PREPARING || callStage == CallStage.DIALING ||
@@ -988,7 +993,7 @@ class WebCapsule private constructor(c: Context) {
 
 
     fun retryNow() {
-        userEndedCall = false; zombieRedials = 0   // s247 你亲手再试,解除挂断终态
+        userEndedCall = false; zombieRedials = 0; deadLatchAt = 0L   // s247/s255 你亲手再试,解除挂断终态与判死闩
         main.post {
             RunLog.i("通话", "你点了立刻再试一次 | 阶段=" + callStage + " 健康=" + healthReason)
             if (FocusNotif.inCallNow) return@post
@@ -1011,7 +1016,7 @@ class WebCapsule private constructor(c: Context) {
 
     /** 长按/点岛回页：要通话。已经在拨就只拉回前台，绝不再点（洞三）。 */
     fun clickCall() {
-        userEndedCall = false; zombieRedials = 0   // s247 你亲手要通话,解除挂断终态
+        userEndedCall = false; zombieRedials = 0; deadLatchAt = 0L   // s247/s255 你亲手要通话,解除挂断终态与判死闩
         if (LockGate.blocked(ctx, "clickCall")) return
         lateHangUntil = 0L   // 用户又要通话了，上一轮的迟到挂断盯防作废
         main.post {
@@ -1864,6 +1869,7 @@ class WebCapsule private constructor(c: Context) {
         FocusNotif.inCallNow = false
         FocusNotif.callMicDead = false
         inCallSince = 0L
+        deadLatchAt = System.currentTimeMillis(); deadLatchSuppressed = 0; deadLatchLogAt = 0L
         NailongPhase.holdOn = false; NailongPhase.micMuted = false
         try { web?.evaluateJavascript("window.__nlEls=null;window.__nlHangBtn=null;" +
             CallJs.RESET_DOWN_JS, null) } catch (ignored: Exception) {}
@@ -2715,7 +2721,36 @@ class WebCapsule private constructor(c: Context) {
                                 }
                             }
                         }
-                        val inCall = o.optBoolean("inCall", false)
+                        val domInCall = o.optBoolean("inCall", false)
+                        // s255 判死闩:判死后页面挂断钮陈旧可见报的inCall是弱信号,
+                        // 无真连接证据就不采信,防状态翻面自激。DOM变false=页面真
+                        // 回可拨,解闩;pc真connected也解闩走正常采信。
+                        val hbLatch = o.optJSONObject("hb")
+                        fun hbArr(k: String): List<String> {
+                            val a = hbLatch?.optJSONArray(k) ?: return emptyList()
+                            return (0 until a.length()).map { a.optString(it).substringBefore('/') }
+                        }
+                        if (!domInCall && deadLatchAt > 0L) {
+                            deadLatchAt = 0L
+                            RunLog.i("通话", "页面挂断钮消失回到可拨,判死闩解除 | 期间抑制陈旧信号 " +
+                                deadLatchSuppressed + " 次")
+                            deadLatchSuppressed = 0
+                        }
+                        val latchSuppress = DeadCallLatch.suppress(deadLatchAt, domInCall,
+                            hbArr("pcs"), hbArr("mic"), callActive() || pendingCall)
+                        if (latchSuppress) {
+                            deadLatchSuppressed++
+                            val nowL = System.currentTimeMillis()
+                            if (deadLatchLogAt == 0L || nowL - deadLatchLogAt > 30_000) {
+                                deadLatchLogAt = nowL
+                                RunLog.i("通话", "陈旧页面还报在通话(挂断钮在但连接已关),判死闩不采信" +
+                                    " | 已抑制 " + deadLatchSuppressed + " 次,状态保持已结束")
+                            }
+                        } else if (domInCall && deadLatchAt > 0L) {
+                            deadLatchAt = 0L; deadLatchSuppressed = 0
+                            RunLog.i("通话", "心跳出现真连接,判死闩解除,按真通话采信")
+                        }
+                        val inCall = domInCall && !latchSuppress
                         if (inCall != FocusNotif.inCallNow) {
                             FocusNotif.inCallNow = inCall
                             SendQueue.onCallTransition(inCall)

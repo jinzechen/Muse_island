@@ -19,4 +19,17 @@ object AppPrefs {
             RunLog.i("设置", "激活自动通话=" + on + "(已持久化,重启保留)")
         } catch (e: Exception) {}
     }
+
+    // s252 亲手改助理让行：到期时刻持久化，守护重启也不许立刻抢回。
+    private const val KEY_ASSISTANT_YIELD_UNTIL = "assistant_manual_yield_until"
+    fun assistantYieldUntil(ctx: Context): Long = try {
+        ctx.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .getLong(KEY_ASSISTANT_YIELD_UNTIL, 0L)
+    } catch (e: Exception) { 0L }
+    fun setAssistantYieldUntil(ctx: Context, until: Long) {
+        try {
+            ctx.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                .edit().putLong(KEY_ASSISTANT_YIELD_UNTIL, until).apply()
+        } catch (e: Exception) {}
+    }
 }

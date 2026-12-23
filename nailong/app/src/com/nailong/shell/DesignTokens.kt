@@ -506,7 +506,11 @@ fun iconOnlyButton(
     b.text = ""
     b.contentDescription = description
     b.isAllCaps = false
-    b.background = rippleOf(roundedBg(fill, ctx.dp(radiusDp).toFloat(), stroke, ctx.dp(1)))
+    // s250：中性玻璃钮走液态玻璃透镜；黄/红等实色钮保持平涂（突出动作不进玻璃）
+    b.background = rippleOf(
+        if (fill == NailongColors.GLASS_FILL)
+            liquidGlassBg(ctx, ctx.dp(radiusDp).toFloat(), fill, stroke)
+        else roundedBg(fill, ctx.dp(radiusDp).toFloat(), stroke, ctx.dp(1)))
     b.setPadding(0, 0, 0, 0)
     b.minWidth = ctx.dp(44); b.minimumWidth = ctx.dp(44)   // 苹果触控地板44
     b.minHeight = ctx.dp(44); b.minimumHeight = ctx.dp(44)

@@ -73,6 +73,10 @@ class Recorder(ctx: Context, private val listener: WakeListener?) {
         return running
     }
 
+    /** s252 状态不假活：真持麦才算在录。让麦等待时 running 旗还是
+     *  true，但 activeRecord 已释放，主页不许报「录音守护中」。 */
+    fun isHoldingMic(): Boolean = running && activeRecord != null
+
     private fun dir(): File {
         val d = File(ctx.filesDir, "recordings")
         if (!d.exists()) d.mkdirs()

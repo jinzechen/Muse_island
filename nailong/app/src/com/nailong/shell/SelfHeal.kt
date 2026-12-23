@@ -95,9 +95,14 @@ object SelfHeal {
             // 两个都指奶龙才算助理是自己。旧版只看 assistant，
             // voice_interaction_service 分叉到小爱时自检还报 true
             assistantMine = try {
-                AssistantReclaim.verify(
+                // s252 与对账同口径：三键无分叉才算助理是自己
+                // （识别键空不算分叉，见 AssistantReclaim.plan）
+                AssistantReclaim.plan(
                     Settings.Secure.getString(cr, AssistantReclaim.KEY_ASSISTANT),
-                    Settings.Secure.getString(cr, AssistantReclaim.KEY_VOICE))
+                    Settings.Secure.getString(cr, AssistantReclaim.KEY_VOICE),
+                    recognition = Settings.Secure.getString(
+                        cr, AssistantReclaim.KEY_RECOGNITION)
+                ).action == AssistantReclaim.Action.NONE
             } catch (e: Exception) { false },
             canWriteSecure = ctx.checkSelfPermission(
                 android.Manifest.permission.WRITE_SECURE_SETTINGS) ==
