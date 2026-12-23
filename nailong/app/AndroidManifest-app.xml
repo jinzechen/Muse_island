@@ -1,0 +1,154 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="com.nailong.shell"
+    android:versionCode="73"
+    android:versionName="0.6.0">
+    <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="34"/>
+    <uses-permission android:name="android.permission.RECORD_AUDIO"/>
+    <!-- Android 17 屏幕内容（十四问控件树假设一）：保护级别真机环境行会记，别先假设 -->
+    <uses-permission android:name="android.permission.READ_ASSIST_STRUCTURE_SCREEN_CONTENT"/>
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE"/>
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION"/>
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE"/>
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED"/>
+    <uses-permission android:name="android.permission.WAKE_LOCK"/>
+    <uses-permission android:name="android.permission.INTERNET"/>
+    <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW"/>
+    <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS"/>
+    <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS"/>
+    <uses-permission android:name="android.permission.SCHEDULE_EXACT_ALARM"/>
+    <!-- 以下为签名级权限：APP 版不会授予，模块版 priv-app 白名单授予 -->
+    <uses-permission android:name="android.permission.WRITE_SECURE_SETTINGS"/>
+    <uses-permission android:name="android.permission.PACKAGE_USAGE_STATS"/>
+    <queries>
+        <intent><action android:name="android.intent.action.TTS_SERVICE"/></intent>
+        <intent><action android:name="android.speech.RecognitionService"/></intent>
+        <package android:name="com.xiaomi.mibrain.speech"/>
+    </queries>
+    <application android:name=".NailongApp"
+        android:label="奶龙"
+        android:icon="@drawable/ic_launcher"
+        android:roundIcon="@drawable/ic_launcher"
+        android:theme="@android:style/Theme.DeviceDefault"
+        android:allowBackup="false">
+        <activity android:name=".MainActivity" android:exported="true"
+            android:launchMode="singleTop" android:label="奶龙">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN"/>
+                <category android:name="android.intent.category.LAUNCHER"/>
+            </intent-filter>
+        </activity>
+        <service android:name=".ShellService" android:exported="false"
+            android:stopWithTask="false"
+            android:foregroundServiceType="specialUse">
+            <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="奶龙常驻守护：灵动岛同步与语音唤醒"/>
+        </service>
+        <!-- 奶龙当默认数字助理：长按电源键由系统分发到奶龙会话 -->
+        <service android:name=".NailongVoiceInteractionService"
+            android:label="奶龙"
+            android:exported="true"
+            android:permission="android.permission.BIND_VOICE_INTERACTION">
+            <meta-data android:name="android.voice_interaction"
+                android:resource="@xml/voice_interaction_service"/>
+            <intent-filter>
+                <action android:name="android.service.voice.VoiceInteractionService"/>
+            </intent-filter>
+        </service>
+        <service android:name=".NailongSessionService"
+            android:exported="true"
+            android:permission="android.permission.BIND_VOICE_INTERACTION"/>
+        <!-- s149:识别服务是助理资格必需件,缺了系统判 NOT VALID 长按全废;如实报错不假装 -->
+        <service android:name=".NailongRecognitionService"
+            android:label="奶龙"
+            android:exported="true"
+            android:permission="android.permission.BIND_RECOGNITION_SERVICE">
+            <meta-data android:name="android.speech"
+                android:resource="@xml/recognition_service"/>
+            <intent-filter>
+                <action android:name="android.speech.RecognitionService"/>
+                <category android:name="android.intent.category.DEFAULT"/>
+            </intent-filter>
+        </service>
+        <activity android:name=".AccountImportActivity" android:exported="true"
+            android:label="导入账号包" android:theme="@android:style/Theme.Translucent.NoTitleBar"/>
+        <activity android:name=".WebCapsuleActivity" android:exported="true"
+            android:label="官网胶囊"/>
+        <!-- Android 17 透明跳板 + ACTION_ASSIST 兜底:拿到焦点再触发会话,防后台剥截图 -->
+        <activity android:name=".AssistTrampolineActivity" android:exported="true"
+            android:label="奶龙" android:excludeFromRecents="true"
+            android:launchMode="singleInstance" android:taskAffinity=""
+            android:theme="@android:style/Theme.Translucent.NoTitleBar">
+            <intent-filter>
+                <action android:name="android.intent.action.ASSIST"/>
+                <category android:name="android.intent.category.DEFAULT"/>
+            </intent-filter>
+        </activity>
+        <!-- 运行日志页：能翻、能一键系统分享到会话。分享走自家只读 provider
+             （手工构建没 AndroidX，FileProvider 自己顶），只认 logs 目录 -->
+        <!-- singleTop 是单实例的系统层那道闸；以前没写 launchMode，
+             点一次压一个，关一个底下还有一个 -->
+        <activity android:name=".LogViewerActivity" android:exported="false"
+            android:launchMode="singleTop"
+            android:label="日志" android:excludeFromRecents="true"
+            android:theme="@android:style/Theme.DeviceDefault.NoActionBar"/>
+        <provider android:name=".LogFileProvider"
+            android:authorities="com.nailong.shell.logs"
+            android:exported="false" android:grantUriPermissions="true"/>
+        <!-- 文件跳板独立空任务:默认 affinity+NEW_TASK 会把奶龙 App 任务(HOME)带到前台闪现;
+             singleTop+taskAffinity="" +excludeFromRecents 只进自己的任务。禁用 noHistory(杀结果回调) -->
+        <activity android:name=".FilePickerActivity" android:exported="false"
+            android:launchMode="singleTop" android:taskAffinity=""
+            android:excludeFromRecents="true"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar"/>
+        <activity android:name=".TalkActivity" android:exported="true"
+            android:launchMode="singleTop"
+            android:label="和奶龙通话"/>
+        <service android:name=".NailongAccessibilityService"
+            android:label="奶龙无障碍"
+            android:exported="true"
+            android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+            <intent-filter>
+                <action android:name="android.accessibilityservice.AccessibilityService"/>
+            </intent-filter>
+            <meta-data android:name="android.accessibilityservice"
+                android:resource="@xml/accessibility_service"/>
+        </service>
+        <service android:name=".NailongNotificationListener"
+            android:label="奶龙通知"
+            android:exported="true"
+            android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE">
+            <intent-filter>
+                <action android:name="android.service.notification.NotificationListenerService"/>
+            </intent-filter>
+        </service>
+        <meta-data android:name="xposedmodule" android:value="true"/>
+        <meta-data android:name="xposeddescription" android:value="奶龙超级岛与电源键唤醒"/>
+        <meta-data android:name="xposedminversion" android:value="82"/>
+        <meta-data android:name="xposedscope" android:resource="@array/xposed_scope"/>
+        <receiver android:name=".BootReceiver" android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED"/>
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED"/>
+            </intent-filter>
+        </receiver>
+        <receiver android:name=".WatchdogReceiver" android:exported="false">
+            <intent-filter>
+                <action android:name="com.nailong.shell.WATCHDOG"/>
+            </intent-filter>
+        </receiver>
+            <receiver android:name=".OfficialReceiver" android:exported="true">
+            <intent-filter>
+                <action android:name="com.nailong.shell.OFFICIAL"/>
+            </intent-filter>
+        </receiver>
+            <activity android:name=".ScreenRecordActivity" android:exported="false"
+            android:launchMode="singleTop" android:taskAffinity=""
+            android:excludeFromRecents="true"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar"/>
+        <service android:name=".ScreenRecordService" android:exported="false"
+            android:foregroundServiceType="mediaProjection|microphone"/>
+    </application>
+</manifest>

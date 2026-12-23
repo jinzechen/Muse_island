@@ -1,0 +1,7 @@
+out/
+*.apk
+*.keystore
+*.jks
+secrets/
+*.secret
+module/system/priv-app/NailongShell/NailongShell.apk

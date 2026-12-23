@@ -1,0 +1,6 @@
+id=nailong-watchdog
+name=奶龙看门狗 (Nailong Watchdog)
+version=1.1.0
+versionCode=3
+author=Nailong
+description=两件事：root录屏代执行零弹窗；：锁屏清理把奶龙强停、摘掉无障碍之后，45 秒内把无障碍名单补回（别家条目不动）、把守护拉回来。不带 APK、不带 priv-app，不改系统别的东西。你亲手停了守护它就不拉。
