@@ -40,7 +40,26 @@ object SelfHeal {
             if (!KeepAlive.isEnabled(ctx)) return@post
             val a11yBound = IslandAccessibilityService.instance != null
             val attached = IslandGate.islandAttached()
-            val line = "无障碍绑上=" + a11yBound + " 岛窗=" + attached
+            // 助理三键只读对账（与 ShellService 对账同口径：识别键空
+            // 不算分叉）。没启用过对账就明说未启用，不在这里写设置。
+            val assistantLine = try {
+                val cr = ctx.contentResolver
+                val plan = AssistantReclaim.plan(
+                    android.provider.Settings.Secure.getString(
+                        cr, AssistantReclaim.KEY_ASSISTANT),
+                    android.provider.Settings.Secure.getString(
+                        cr, AssistantReclaim.KEY_VOICE),
+                    recognition = android.provider.Settings.Secure.getString(
+                        cr, AssistantReclaim.KEY_RECOGNITION))
+                when {
+                    plan.action == AssistantReclaim.Action.NONE -> "助理三键=自己"
+                    AppPrefs.assistantGuardEnabled(ctx) ->
+                        "助理三键=分叉(" + plan.diverged.joinToString(",") + ")"
+                    else -> "助理三键=未启用"
+                }
+            } catch (e: Exception) { "助理三键=读不到" }
+            val line = "无障碍绑上=" + a11yBound + " 岛窗=" + attached +
+                " " + assistantLine
             when {
                 a11yBound && attached -> {
                     if (line != lastLine) {

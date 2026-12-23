@@ -611,6 +611,12 @@ class WebCapsule private constructor(c: Context) {
     // 挂断优先:用户亲手挂断=终态,立刻清意图、作废排队重拨,直到亲手再拨才解除
     @Volatile private var userEndedCall = false
     @Volatile private var zombieRedials = 0
+    // 判死闩:判死后陈旧DOM inCall(挂断钮还在但pc全关)不再采信,
+    // 防状态几秒一轮翻面。DOM变false/真连接/亲手再拨才解除。
+    @Volatile private var deadLatchAt = 0L
+    @Volatile private var deadLatchSuppressed = 0
+    @Volatile private var deadLatchLogAt = 0L
+    @Volatile private var hardDeadRounds = 0
 
     // 轮询喂的「可拨」证据：名字和通话钮各自最后一次被读到的时刻
     @Volatile private var lastNameAt = 0L
@@ -972,7 +978,7 @@ class WebCapsule private constructor(c: Context) {
 
 
     fun retryNow() {
-        userEndedCall = false; zombieRedials = 0
+        userEndedCall = false; zombieRedials = 0; deadLatchAt = 0L   // 亲手再试,解除挂断终态与判死闩
         main.post {
             RunLog.i("通话", "你点了立刻再试一次 | 阶段=" + callStage + " 健康=" + healthReason)
             if (IslandState.inCallNow) return@post
@@ -994,7 +1000,7 @@ class WebCapsule private constructor(c: Context) {
 
     /** 长按/点岛回页：要通话。已经在拨就只拉回前台，绝不再点（洞三）。 */
     fun clickCall() {
-        userEndedCall = false; zombieRedials = 0
+        userEndedCall = false; zombieRedials = 0; deadLatchAt = 0L   // 亲手要通话,解除挂断终态与判死闩
         if (LockGate.blocked(ctx, "clickCall")) return
         lateHangUntil = 0L   // 用户又要通话了，上一轮的迟到挂断盯防作废
         main.post {
@@ -2523,7 +2529,52 @@ class WebCapsule private constructor(c: Context) {
                                 }
                             }
                         }
-                        val inCall = o.optBoolean("inCall", false)
+                        val domInCall = o.optBoolean("inCall", false)
+                        // 判死闩:心跳硬证据(pc全关/麦轨全没)连续两轮判死上闩,
+                        // 之后页面挂断钮陈旧可见报的inCall是弱信号,无真连接
+                        // 证据就不采信,防状态翻面自激。DOM变false=页面真回
+                        // 可拨,解闩;pc真connected也解闩走正常采信;亲手再拨
+                        // 在retryNow/clickCall解闩。拨号进行中不判死不抑制。
+                        val hbLatch = o.optJSONObject("hb")
+                        fun hbArr(k: String): List<String> {
+                            val a = hbLatch?.optJSONArray(k) ?: return emptyList()
+                            return (0 until a.length()).map { a.optString(it).substringBefore('/') }
+                        }
+                        val hbPcs = hbArr("pcs"); val hbMic = hbArr("mic")
+                        if (IslandState.inCallNow && domInCall && !callActive() &&
+                                !pendingCall && deadLatchAt == 0L &&
+                                DeadCallLatch.hardDead(domInCall, hbPcs, hbMic)) {
+                            hardDeadRounds++
+                            if (hardDeadRounds >= DeadCallLatch.HARD_ROUNDS) {
+                                hardDeadRounds = 0
+                                deadLatchAt = System.currentTimeMillis()
+                                deadLatchSuppressed = 0; deadLatchLogAt = 0L
+                                RunLog.w("通话", "这通电话其实早就断了(pc=" + hbPcs +
+                                    " 麦轨=" + hbMic + "),页面挂断钮还留着。" +
+                                    "判死上闩,陈旧inCall不再采信,状态拉回已结束")
+                            }
+                        } else hardDeadRounds = 0
+                        if (!domInCall && deadLatchAt > 0L) {
+                            deadLatchAt = 0L
+                            RunLog.i("通话", "页面挂断钮消失回到可拨,判死闩解除 | 期间抑制陈旧信号 " +
+                                deadLatchSuppressed + " 次")
+                            deadLatchSuppressed = 0
+                        }
+                        val latchSuppress = DeadCallLatch.suppress(deadLatchAt, domInCall,
+                            hbPcs, hbMic, callActive() || pendingCall)
+                        if (latchSuppress) {
+                            deadLatchSuppressed++
+                            val nowL = System.currentTimeMillis()
+                            if (deadLatchLogAt == 0L || nowL - deadLatchLogAt > 30_000) {
+                                deadLatchLogAt = nowL
+                                RunLog.i("通话", "陈旧页面还报在通话(挂断钮在但连接已关),判死闩不采信" +
+                                    " | 已抑制 " + deadLatchSuppressed + " 次,状态保持已结束")
+                            }
+                        } else if (domInCall && deadLatchAt > 0L) {
+                            deadLatchAt = 0L; deadLatchSuppressed = 0
+                            RunLog.i("通话", "心跳出现真连接,判死闩解除,按真通话采信")
+                        }
+                        val inCall = domInCall && !latchSuppress
                         if (inCall != IslandState.inCallNow) {
                             IslandState.inCallNow = inCall
                             SendQueue.onCallTransition(inCall)
@@ -3242,7 +3293,12 @@ if(de){de.classList.add('dark');de.classList.remove('light');
             "var body=bodyAll.slice(0,400);" +
             "var errPage=!nr&&bodyAll.length<1500&&(/This page is unavailable|ROUTER_[A-Z_]+|temporarily unavailable|Bad Gateway|Gateway Time|Service Unavailable|Internal Server Error/i.test(bodyAll.slice(0,1200))||(/^50[0-9]\\b/.test(bodyAll.trim())&&bodyAll.length<600)||(bodyAll.indexOf('Reload page')>=0&&bodyAll.length<600));" +
             "var login=/登录|sign in|log in/i.test(body)&&!nr;" +
-            "return JSON.stringify({url:location.href,title:document.title," +
+            // 通话心跳实物:pc连接状态、麦轨状态。本地inCallNow不在
+            // 里面,它正是被审的那个(判死闩靠这份证据上闩/解闩)
+            "var __hb2={pcs:[],mic:[],vis:document.visibilityState};" +
+            "try{(window.__miPcs||[]).forEach(function(pc){__hb2.pcs.push(pc.connectionState+'/'+pc.iceConnectionState);});" +
+            "(window.__miMicTracks||[]).forEach(function(t){__hb2.mic.push(t.readyState+(t.muted?'/muted':'')+(t.enabled?'':'/off'));});}catch(e){}" +
+            "return JSON.stringify({url:location.href,title:document.title,hb:__hb2," +
             "name:name?txt(name):'',status:status,login:login,errPage:errPage,bodyLen:bodyAll.length,inCall:(inCall||inCallEarly),avBig:avBig,route:(window.__miRoute||'none'),avTag:avTag,avSrcPat:avSrcPat,avSha:(window.__miAvSha||''),avCt:(av&&av.currentTime?av.currentTime:0),net:net,callInfo:callInfo,avInfo:avInfo," +
             "rtcStats:(window.__miRtcStats||''),audInfo:(window.__miAudInfo||''),av:ar?[ar.left*dpr,ar.top*dpr,ar.right*dpr,ar.bottom*dpr]:null," +
             "nr:nr?[nr.left*dpr,nr.top*dpr,nr.right*dpr,nr.bottom*dpr]:null});" +

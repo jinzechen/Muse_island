@@ -78,6 +78,8 @@ class IslandAccessibilityService : AccessibilityService() {
         if (t != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED &&
                 t != AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED) return
         val pkg = e.packageName.toString()
+        if (pkg == "com.android.settings")
+            lastSettingsForegroundAt = System.currentTimeMillis()
         val os = officialSync
         if (os != null && (OfficialSync.isMusePkg(pkg) || OfficialSync.isBrowserPkg(pkg))) {
             try { os.scanFromEvent(e.source, pkg) } catch (ignored: Exception) {}
@@ -165,6 +167,12 @@ class IslandAccessibilityService : AccessibilityService() {
     companion object {
         private const val TAG = "IslandA11y"
         @JvmField @Volatile var curApp: String = ""
+        /** 系统设置页最近在前台的时刻。助理两键整齐改指别家且设置页
+         *  刚在前台，才判用户亲手改、让行不抢；后台被抢没有这个证据。 */
+        @JvmField @Volatile var lastSettingsForegroundAt: Long = 0L
+        fun settingsRecentlyForeground(now: Long): Boolean =
+            curApp == "com.android.settings" ||
+                (lastSettingsForegroundAt > 0 && now - lastSettingsForegroundAt < 60_000L)
         @JvmField @Volatile var curWindowText: String = ""
         @JvmField @Volatile var instance: IslandAccessibilityService? = null
 

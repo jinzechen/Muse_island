@@ -63,3 +63,12 @@ kotlinc -classpath <android.jar> -include-runtime -d /tmp/fp-test.jar \
   tests/FrameProbeTest.kt
 java -jar /tmp/fp-test.jar   # 期望 checks=14 failures=0
 ```
+
+助理对账/通话音频保护/判死闩的纯判定也有一份离机桩测（27 项）：
+
+```sh
+kotlinc -include-runtime -d /tmp/fix-test.jar \
+  app/src/io/github/jinzechen/museisland/FixPolicies.kt \
+  tests/FixPoliciesTest.kt
+java -jar /tmp/fix-test.jar   # 期望 checks=27 failures=0
+```

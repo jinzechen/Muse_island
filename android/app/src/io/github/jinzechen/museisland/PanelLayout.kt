@@ -189,8 +189,7 @@ class IslandPanel(ctx: Context, private val actions: PanelActions) : FrameLayout
 
         // 加载/错误横幅：只吃对话的高度，官网灰白错误页到不了用户眼前
         banner.orientation = LinearLayout.VERTICAL
-        banner.background = roundedBg(IslandColors.GLASS_FILL, dp(18).toFloat(),
-            IslandColors.BORDER_SOFT, dp(1))
+        banner.background = liquidGlassBg(ctx, dp(18).toFloat()) // 液态玻璃
         banner.setPadding(dp(16), dp(12), dp(16), dp(12))
         banner.visibility = GONE
         bannerText.apply {
@@ -254,8 +253,7 @@ class IslandPanel(ctx: Context, private val actions: PanelActions) : FrameLayout
         // 里面只有加号、打字、发送——电平点阵删了，波形不进输入框
         inputRow.orientation = LinearLayout.HORIZONTAL
         inputRow.gravity = Gravity.CENTER_VERTICAL
-        inputRow.background = roundedBg(IslandColors.GLASS_FILL, dp(26).toFloat(),
-            IslandColors.BORDER_SOFT, dp(1))
+        inputRow.background = liquidGlassBg(ctx, dp(26).toFloat()) // 液态玻璃胶囊
         inputRow.setPadding(dp(6), dp(4), dp(6), dp(4))
         inputRow.setOnClickListener { showKeyboard() }
         if (actions.onPlus != null) {
@@ -463,8 +461,8 @@ class IslandPanel(ctx: Context, private val actions: PanelActions) : FrameLayout
     fun markCrashUnread(on: Boolean) {
         if (crashUnread == on) return; crashUnread = on
         val b = logBtn ?: return
-        b.background = rippleOf(roundedBg(IslandColors.GLASS_FILL, dp(999).toFloat(),
-            if (on) IslandColors.YELLOW else IslandColors.BORDER_SOFT, dp(if (on) 2 else 1)))
+        b.background = rippleOf(liquidGlassBg(b.context, dp(999).toFloat(),
+            stroke = if (on) IslandColors.YELLOW else IslandColors.BORDER_SOFT))
         b.contentDescription = if (on) "运行日志，有一次崩溃没看" else "运行日志，能翻、能一键发到会话"
     }
 
