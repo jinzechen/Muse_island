@@ -608,6 +608,9 @@ class WebCapsule private constructor(c: Context) {
     @Volatile private var callFailure = ""     // 给人看的失败一句，FAILED 时才有
     @Volatile private var lastEscalateWhy = ""
     @Volatile private var callWatchdogOn = false
+    // 挂断优先:用户亲手挂断=终态,立刻清意图、作废排队重拨,直到亲手再拨才解除
+    @Volatile private var userEndedCall = false
+    @Volatile private var zombieRedials = 0
 
     // 轮询喂的「可拨」证据：名字和通话钮各自最后一次被读到的时刻
     @Volatile private var lastNameAt = 0L
@@ -969,6 +972,7 @@ class WebCapsule private constructor(c: Context) {
 
 
     fun retryNow() {
+        userEndedCall = false; zombieRedials = 0
         main.post {
             RunLog.i("通话", "你点了立刻再试一次 | 阶段=" + callStage + " 健康=" + healthReason)
             if (IslandState.inCallNow) return@post
@@ -990,6 +994,7 @@ class WebCapsule private constructor(c: Context) {
 
     /** 长按/点岛回页：要通话。已经在拨就只拉回前台，绝不再点（洞三）。 */
     fun clickCall() {
+        userEndedCall = false; zombieRedials = 0
         if (LockGate.blocked(ctx, "clickCall")) return
         lateHangUntil = 0L   // 用户又要通话了，上一轮的迟到挂断盯防作废
         main.post {
@@ -1017,6 +1022,10 @@ class WebCapsule private constructor(c: Context) {
     }
 
     private fun startCall(why: String) {
+        if (userEndedCall) {
+            RunLog.i("通话", "你已挂断,拒绝自动拨号 | 来源=" + why)
+            return
+        }
         val now = System.currentTimeMillis()
         callGen++; val gen = callGen
         callAttempt = 1; callStartedAt = now; stageSince = now; clickedAt = 0L
@@ -2343,6 +2352,14 @@ class WebCapsule private constructor(c: Context) {
                 return@post
             }
             hangupInProgress = true; hangupCallbacks.add(cb)
+            // s247 挂断优先:你亲手挂断立刻清意图、作废排队重拨,不等页面回执。
+            // 旧版等回执才清,心跳判僵尸抢在回执前排队重拨,挂了又拨回来。
+            userEndedCall = true
+            IslandPhase.callIntent = false
+            try { ctx.getSharedPreferences("call_intent_persist", 0).edit()
+                .putBoolean("want", false).apply() } catch (ignored: Exception) {}
+            callGen++
+            RunLog.i("通话", "你亲手挂断,意图立刻清掉、排队自动重拨作废")
             val t0 = System.currentTimeMillis()
             fun finish(result: String) {
                 hangupInProgress = false
@@ -2404,8 +2421,12 @@ class WebCapsule private constructor(c: Context) {
                     }
                 }
                 if (el > 12000) {
+                    // s247 无回执也清意图、停重拨(挂断优先);页面留着露出网页
+                    // 让你亲手挂,守护录音不恢复,迟到再接通60秒内自动挂掉
+                    cancelPendingCall()
+                    lateHangUntil = t0 + 60000
                     RunLog.w("通话", "挂断没等到回执：试了 " + attempt + " 次、等了 12 秒，" +
-                        "轮询还说通话连着。我不关页面、不清意图、更不装挂了 | 最后证据 " +
+                        "轮询还说通话连着。意图已清、不会自动重拨,页面留着让你亲手挂 | 最后证据 " +
                         lastEvidence.take(300))
                     DiagProbe.run(web, "挂断没回执", force = true)
                     finish("failed attempts=" + attempt + " " + lastEvidence.take(200))
