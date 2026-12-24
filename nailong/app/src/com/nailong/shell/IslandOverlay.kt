@@ -315,7 +315,7 @@ class IslandOverlay(private val svc: AccessibilityService) {
                 topRow.gravity = Gravity.CENTER_VERTICAL
                 val avatarPx = IslandGeometryPolicy.avatarSize(sbH0, svc.resources.displayMetrics.density)
                 // 同心边距:左距=(胶囊高-形象)/2,与上下距相等(live-activities同心放置)
-                topRow.setPadding(((capH0 - avatarPx) / 2).coerceAtLeast(dp(4)), 0, dp(10), 0)
+                topRow.setPadding(((capH0 - avatarPx) / 2).coerceAtLeast(dp(4)), 0, dp(4), 0) // s273右padding与几何padRight同步
                 topRow.clipChildren = true; topRow.clipToPadding = true
                 topRow.addView(avatarView, LinearLayout.LayoutParams(avatarPx, avatarPx).apply { gravity = Gravity.CENTER_VERTICAL }) // s266左龙完全在状态栏内
                 val spacerView = View(ctx); spacer = spacerView
@@ -655,6 +655,7 @@ class IslandOverlay(private val svc: AccessibilityService) {
                     sbHStored, cutLeftStored, cutRightStored,
                     svc.resources.displayMetrics.density, textW, showCall, expandedW)
                 geomStored = geom
+                topRowView?.let { val capH = IslandGeometryPolicy.capsuleHeight(sbHStored, svc.resources.displayMetrics.density); val av = IslandGeometryPolicy.avatarSize(sbHStored, svc.resources.displayMetrics.density); it.setPadding(((capH-av)/2).coerceAtLeast(dp(4)),0,geom.padRight,0) }
                 spacer?.let { if (it.layoutParams.width != geom.spacerWidth)
                     it.layoutParams = LinearLayout.LayoutParams(geom.spacerWidth, dp(1)) }
                 label?.let { if (it.layoutParams.width != geom.labelWidth)
