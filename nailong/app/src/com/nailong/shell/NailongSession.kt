@@ -264,7 +264,7 @@ class NailongSession(ctx: Context) : VoiceInteractionSession(ctx) {
             onRedial = {
                 RunLog.i("按钮", "你点了重新通话（挂断留页文字态）")
                 panel?.setCallEnded(false); dock?.setTextMode(false)
-                WebCapsule.get(context).clickCall()
+                WebCapsule.get(context).clickCall(CallSource.MANUAL_REDIAL)
             },
             onExpand = {
                 // 坞身点击或上滑回长按页（15:49 那个「只剩坞、没回路」的补法）
@@ -1474,18 +1474,34 @@ class NailongSession(ctx: Context) : VoiceInteractionSession(ctx) {
         if (wc.zombieNotice.isNotEmpty()) {
             addMsg(wc.zombieNotice); wc.zombieNotice = ""
         }
-        if (FocusNotif.inCallNow) {
-            NailongPhase.callIntent = true
-            RunLog.i("唤醒", "回页面，本地说在通话,心跳正在核;核出是僵尸我会自动重拨")
-        } else if (AppPrefs.autoCall(context)) {
-            RunLog.i("唤醒", "激活自动通话开着,长按自动拨号")
-            wc.clickCall()
-        } else {
-            // s118默认不自动通话:文字态,手动点坞上通话钮才拨;发送不被拨号闸挡
-            NailongPhase.callIntent = false
-            panel?.setCallEnded(true); dock?.setTextMode(true)
-            RunLog.i("唤醒", "激活自动通话关着,进长按页文字态,手动点通话才拨")
-            SendQueue.kick("text-mode-wake")
+        // s264 长按只开页:拨号只认亲手/开关。陈旧inCallNow不许设意图绕开关重拨
+        val autoCallOn = AppPrefs.autoCall(context)
+        val intentBefore = NailongPhase.callIntent
+        val wakeDecision = WakeCallPolicy.decide(
+            FocusNotif.inCallNow, intentBefore, autoCallOn)
+        RunLog.i("唤醒", "拨号判定=" + wakeDecision + " 自动通话开关=" +
+            (if (autoCallOn) "开" else "关") + " 本地通话=" + FocusNotif.inCallNow +
+            " 意图(唤醒前)=" + intentBefore)
+        when (wakeDecision) {
+            WakeCallPolicy.Decision.RESUME ->
+                RunLog.i("唤醒", "回页面，通话意图还在,心跳正在核;核出是僵尸我会自动重拨")
+            WakeCallPolicy.Decision.AUTO_DIAL -> {
+                RunLog.i("唤醒", "激活自动通话开着,长按自动拨号")
+                wc.clickCall(CallSource.AUTO_SWITCH)
+            }
+            WakeCallPolicy.Decision.TEXT_STALE -> {
+                // 本地说在通话却没人给过意图:多半上一通结束没读到跳变。
+                // 不设意图、不拨;心跳判死只清状态,真在通话照常展示
+                NailongPhase.callIntent = false
+                RunLog.i("唤醒", "本地说在通话但没显式意图,不擅自重拨,心跳核实中")
+            }
+            WakeCallPolicy.Decision.TEXT -> {
+                // s118默认不自动通话:文字态,手动点坞上通话钮才拨;发送不被拨号闸挡
+                NailongPhase.callIntent = false
+                panel?.setCallEnded(true); dock?.setTextMode(true)
+                RunLog.i("唤醒", "激活自动通话关着,进长按页文字态,手动点通话才拨")
+                SendQueue.kick("text-mode-wake")
+            }
         }
         FocusNotif.callPriority = true
         FocusNotif.callPriorityAt = System.currentTimeMillis()

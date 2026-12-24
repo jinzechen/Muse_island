@@ -189,7 +189,7 @@ class WebCapsule private constructor(c: Context) {
                         
                         System.currentTimeMillis() - sp.getLong("at", 0) < 600_000) {
                         RunLog.i("通话", "进程被杀后拉回,通话意图还在,自动重拨")
-                        main.postDelayed({ if (!FocusNotif.inCallNow) clickCall() }, 3000)
+                        main.postDelayed({ if (!FocusNotif.inCallNow) clickCall(CallSource.PROCESS_RESTORE) }, 3000)
                     }
                 } catch (ignored: Exception) {}
                 // 送达队列接上这个 WebView（十四问集成）：旧 sendToOfficial 已删，
@@ -638,6 +638,8 @@ class WebCapsule private constructor(c: Context) {
     @Volatile private var deadLatchAt = 0L
     @Volatile private var deadLatchSuppressed = 0
     @Volatile private var deadLatchLogAt = 0L
+    // s264 显式通话意图:亲手点通话/重拨或开关授权才置真;陈旧inCallNow不算
+    @Volatile private var explicitCallIntent = false
 
     private fun callActive(): Boolean =
         callStage == CallStage.PREPARING || callStage == CallStage.DIALING ||
@@ -994,6 +996,7 @@ class WebCapsule private constructor(c: Context) {
 
     fun retryNow() {
         userEndedCall = false; zombieRedials = 0; deadLatchAt = 0L   // s247/s255 你亲手再试,解除挂断终态与判死闩
+        explicitCallIntent = true   // s264 亲手来源
         main.post {
             RunLog.i("通话", "你点了立刻再试一次 | 阶段=" + callStage + " 健康=" + healthReason)
             if (FocusNotif.inCallNow) return@post
@@ -1008,14 +1011,20 @@ class WebCapsule private constructor(c: Context) {
             RunLog.i("通话", "通话意图明确取消了（挂断） | 阶段=" + callStage)
         callGen++
         callStage = CallStage.IDLE; callFailure = ""; callAttempt = 0; callStartedAt = 0L
-        pendingCall = false; dialing = false; cardWanted = false
+        pendingCall = false; dialing = false; cardWanted = false; explicitCallIntent = false
         releaseCallWake()
         NailongPhase.callIntent = false
         try { ctx.getSharedPreferences("call_intent_persist", 0).edit().putBoolean("want", false).apply() } catch (ignored: Exception) {}
     }
 
     /** 长按/点岛回页：要通话。已经在拨就只拉回前台，绝不再点（洞三）。 */
-    fun clickCall() {
+    fun clickCall(source: CallSource) {
+        // s264 自动来源纵深防御:开关关着一律拒绝,不清挂断终态/判死闩
+        if (!WakeCallPolicy.autoSourceAllowed(source, AppPrefs.autoCall(ctx))) {
+            RunLog.i("通话", "自动通话关着,拒绝自动拨号 | 来源=" + source)
+            return
+        }
+        explicitCallIntent = true   // 亲手或开关授权,才算显式意图
         userEndedCall = false; zombieRedials = 0; deadLatchAt = 0L   // s247/s255 你亲手要通话,解除挂断终态与判死闩
         if (LockGate.blocked(ctx, "clickCall")) return
         lateHangUntil = 0L   // 用户又要通话了，上一轮的迟到挂断盯防作废
@@ -1857,7 +1866,7 @@ class WebCapsule private constructor(c: Context) {
         // s247 挂断优先+熔断:你亲手挂断/挂断进行中只清状态绝不重拨;
         // 连续自动重拨上限2次,假接通不清计数,超限停在已结束给出口
         val userEnded = userEndedCall || hangupInProgress
-        val canRedial = wasShowing && wantCall && !userEnded && zombieRedials < 2
+        val canRedial = WakeCallPolicy.canZombieRedial(wasShowing, explicitCallIntent, userEnded, zombieRedials) // s264 显式意图硬闸
         RunLog.w("通话", "这通电话其实早就断了(" + why + "),本地状态一直在说谎。" +
             "我清掉僵尸通话、收通话槽" +
             when {
@@ -1892,7 +1901,7 @@ class WebCapsule private constructor(c: Context) {
             main.postDelayed({
                 // s247 排队重拨执行前复查:你在这期间挂断/意图没了/页面关了就作废
                 if (genAtQueue != callGen || userEndedCall || hangupInProgress ||
-                    !NailongPhase.callIntent || !NailongSession.showing) {
+                    !explicitCallIntent || !NailongSession.showing) {
                     RunLog.i("通话", "排队的自动重拨作废 | 你已挂断=" + userEndedCall +
                         " 意图=" + NailongPhase.callIntent + " 页面开着=" + NailongSession.showing)
                     return@postDelayed
@@ -1903,7 +1912,7 @@ class WebCapsule private constructor(c: Context) {
                 }, protectedMs = 60_000)
             }, redialDelayMs)
         } else {
-            NailongPhase.callIntent = false
+            NailongPhase.callIntent = false; explicitCallIntent = false
             try { ctx.getSharedPreferences("call_intent_persist", 0).edit()
                 .putBoolean("want", false).apply() } catch (ignored: Exception) {}
             if (wasShowing && wantCall && !userEnded)
@@ -2552,7 +2561,7 @@ class WebCapsule private constructor(c: Context) {
             hangupInProgress = true; hangupCallbacks.add(cb)
             // s247 挂断优先:你亲手挂断立刻清意图、作废排队重拨,不等页面回执。
             // 旧版等回执才清,心跳判僵尸抢在回执前排队重拨,挂了又拨回来。
-            userEndedCall = true
+            userEndedCall = true; explicitCallIntent = false
             NailongPhase.callIntent = false
             try { ctx.getSharedPreferences("call_intent_persist", 0).edit()
                 .putBoolean("want", false).apply() } catch (ignored: Exception) {}
