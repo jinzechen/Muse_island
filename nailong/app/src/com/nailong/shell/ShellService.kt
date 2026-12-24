@@ -133,7 +133,7 @@ class ShellService : Service() {
                         RunLog.i("键盘", "恢复防抖复查:输入法/他人录音还在,不抢麦")
                     } else {
                         // s276:无通话绝不接回通话麦(23:24造麦源头),只释放残留
-                        if (FocusNotif.inCallNow || NailongPhase.callIntent)
+                        if (WebCapsule.get(this).hasLiveCallForUi()) // s277假通话不接回页面麦
                             WebCapsule.get(this).micYieldForKeyboard(false)
                         else WebCapsule.get(this).releasePageMicIfNoCall("键盘落下无通话")
                         if (KeepAlive.isEnabled(this) && !userPaused && !paused &&
@@ -265,6 +265,8 @@ class ShellService : Service() {
         }
         when (action) {
             ACTION_PAUSE -> { paused = true; userPaused = true
+                // s279手动关双写一致:guard_enabled=false+user_paused_guard=true
+                KeepAlive.setEnabled(this, false)
                 AppPrefs.setUserPaused(this, true); recorder?.stop()
                 WebCapsule.get(this).releasePageMicIfNoCall("用户暂停被动监听")
                 RunLog.i("按钮", "你暂停了录音守护，我不会偷偷恢复（已持久化）") }

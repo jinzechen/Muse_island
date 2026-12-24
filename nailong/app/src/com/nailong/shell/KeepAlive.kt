@@ -28,7 +28,7 @@ class KeepAlive private constructor() {
 
         @JvmStatic
         fun isEnabled(ctx: Context): Boolean {
-            return prefs(ctx).getBoolean(KEY_ENABLED, true)
+            return prefs(ctx).getBoolean(KEY_ENABLED, false) // s279默认关:没明确开过被动监听绝不录
         }
 
         private fun prefs(ctx: Context): SharedPreferences {

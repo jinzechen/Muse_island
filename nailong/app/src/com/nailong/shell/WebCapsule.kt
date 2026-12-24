@@ -674,6 +674,13 @@ class WebCapsule private constructor(c: Context) {
     @Volatile private var deadLatchAt = 0L
     @Volatile private var deadLatchSuppressed = 0
     @Volatile private var deadLatchLogAt = 0L
+    // s277 假通话：最近一轮心跳实物证据 + 进程起点。重启恢复的陈旧
+    // DOM 挂断钮不算真连接；麦恢复/挂断清理/面板显示共用这份证据。
+    private val processStartedAt = System.currentTimeMillis()
+    @Volatile private var lastPcStates: List<String> = emptyList()
+    @Volatile private var lastMicTracks: List<String> = emptyList()
+    @Volatile private var lastLevelAgeMs = -1L
+    @Volatile private var lastPcLiveAt = 0L
     // s264 显式通话意图:亲手点通话/重拨或开关授权才置真;陈旧inCallNow不算
     @Volatile private var explicitCallIntent = false
 
@@ -1840,13 +1847,29 @@ class WebCapsule private constructor(c: Context) {
             return (0 until a.length()).map { a.optString(it) }
         }
         val pcs = arr("pcs"); val mic = arr("mic")
+        val pcStates = pcs.map { it.substringBefore('/') }
+        val micTracks = mic.map { it.substringBefore('/') }
+        val levelAge = if (AudioLevels.lastAt > 0) now - AudioLevels.lastAt else -1L
+        lastPcStates = pcStates; lastMicTracks = micTracks; lastLevelAgeMs = levelAge
+        if (pcStates.any { it == "connected" || it == "connecting" ||
+                it == "checking" || it == "disconnected" } ||
+            micTracks.any { it == "live" } ||
+            (levelAge in 0..CallLiveness.LEVEL_STALE_MS)) lastPcLiveAt = now
+        // s277 连接宽限：拨号中/显式意图刚接通给 pc 建连时间；
+        // 进程刚起 20 秒内无显式意图的 inCall 是重启恢复的陈旧 UI，
+        // 不给宽限，空证据两轮判死上闩。不信 DOM 挂断钮 alone。
+        val grace = callActive() || pendingCall ||
+            (inCallSince > 0 && now - inCallSince < 10_000 &&
+                (explicitCallIntent || NailongPhase.callIntent ||
+                    now - processStartedAt > 20_000))
         val e = CallEvidence(
             hangVisible = domInCall,
-            pcStates = pcs.map { it.substringBefore('/') },
-            micTracks = mic.map { it.substringBefore('/') },
-            levelAgeMs = if (AudioLevels.lastAt > 0) now - AudioLevels.lastAt else -1,
+            pcStates = pcStates,
+            micTracks = micTracks,
+            levelAgeMs = levelAge,
             micZeroMs = if (AudioLevels.micZeroSince > 0) now - AudioLevels.micZeroSince else 0,
-            holdOn = NailongPhase.holdOn, micMuted = NailongPhase.micMuted)
+            holdOn = NailongPhase.holdOn, micMuted = NailongPhase.micMuted,
+            connectingGrace = grace)
         val (verdict, why) = CallLiveness.judge(e)
         val line = "判=" + verdict + "(" + why + ") pc=" + pcs + " 麦轨=" + mic +
             " vis=" + hb.optString("vis") + " 电平包龄=" + e.levelAgeMs +
@@ -1958,6 +1981,14 @@ class WebCapsule private constructor(c: Context) {
             if (wasShowing && wantCall && !userEnded)
                 zombieNotice = "刚才那通断了，自动重拨两次没接上，我先停了。想再通话点坞上的重新通话。"
             SendQueue.flushOnWake("判死清状态")
+            // s277假通话UI还挂在网页上没输入框:4秒后页面仍不可拨且
+            // 没被借走就重载逃生回文字态,队列条目落盘续发不卡死
+            main.postDelayed({
+                if (!FocusNotif.inCallNow && !callActive() && !borrowed && !callable()) {
+                    RunLog.w("网页", "假通话清后页面仍不可拨,重载回文字态让发送直达")
+                    reloadNow("fake-call-clear")
+                }
+            }, 4_000)
         }
     }
 
@@ -2532,9 +2563,26 @@ class WebCapsule private constructor(c: Context) {
      * 读到的已经是新状态，会把对错记到别人头上。结果只认 ok=1。
      */
     @Volatile private var micYieldState: Boolean? = null
-    /** 真通话/拨号中才许接回页面麦（s276 闸门，注释以前写了方法体没实现）。 */
-    private fun callLiveForMic(): Boolean =
-        FocusNotif.inCallNow || NailongPhase.callIntent || callActive()
+    /**
+     * s277 麦恢复只认显式意图+真连接：假 inCallNow（陈旧 DOM 挂断钮）
+     * 单独不放行。真连接证据=pc connected/connecting/checking/
+     * disconnected、活麦轨、近期电平、近期真连接宽限（ICE 重启空窗）；
+     * 拨号中显式意图在也放行。网页亲手拨的通话靠 pc 证据放行。
+     */
+    private fun callLiveForMic(): Boolean {
+        if (callActive() && explicitCallIntent) return true
+        val now = System.currentTimeMillis()
+        val pcLive = lastPcStates.any { it == "connected" || it == "connecting" ||
+                it == "checking" || it == "disconnected" } ||
+            lastMicTracks.any { it == "live" } ||
+            lastLevelAgeMs in 0..CallLiveness.LEVEL_STALE_MS ||
+            (lastPcLiveAt > 0 && now - lastPcLiveAt < 10_000)
+        return pcLive && (FocusNotif.inCallNow || explicitCallIntent ||
+            NailongPhase.callIntent)
+    }
+
+    /** 面板/键盘共用的有效通话：本地说在通话且有真连接证据才算。 */
+    fun hasLiveCallForUi(): Boolean = callLiveForMic() || callActive()
 
     /**
      * 键盘起落让麦（s276 修 23:24 无通话造麦）：
@@ -2695,6 +2743,19 @@ class WebCapsule private constructor(c: Context) {
                         "ms，共试 " + attempt + " 次")
                     schedulePostHangupCheck()
                     finish("ended attempts=" + attempt + " ms=" + el)
+                    return
+                }
+                // s277 挂断钮找不到且 pcs=0：试挂过一轮仍无 pc 无麦轨
+                // 无电平，这是假通话，本地清状态上闩，不等 12 秒失败
+                // 把假状态留给下次打开。真通话 pc 在，不走这条。
+                if (el > 4000 && lastPcStates.isEmpty() && lastMicTracks.isEmpty() &&
+                    (lastLevelAgeMs < 0 || lastLevelAgeMs > CallLiveness.LEVEL_STALE_MS) &&
+                    !callActive()) {
+                    RunLog.w("通话", "挂断钮找不到且无连接无麦轨无电平，本地清假通话 | 最后证据 " +
+                        lastEvidence.take(200))
+                    declareZombieDead("挂断时无pc无麦轨无电平，假通话本地清理")
+                    releaseAudioChannel("假通话本地清理")
+                    finish("ended fake-call-cleared attempts=" + attempt + " ms=" + el)
                     return
                 }
                 if (attempt < attemptAt.size && el >= attemptAt[attempt]) {

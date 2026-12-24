@@ -38,7 +38,7 @@ object AppPrefs {
     private const val KEY_USER_PAUSED = "user_paused_guard"
     fun userPaused(ctx: Context): Boolean = try {
         ctx.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-            .getBoolean(KEY_USER_PAUSED, false)
+            .getBoolean(KEY_USER_PAUSED, true) // s279默认暂停与guard默认关双一致
     } catch (e: Exception) { false }
     fun setUserPaused(ctx: Context, paused: Boolean) {
         try {

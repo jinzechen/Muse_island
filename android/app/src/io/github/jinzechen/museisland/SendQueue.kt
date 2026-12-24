@@ -237,6 +237,7 @@ object SendQueue {
         // 定案要的两个探针点：接通后一份、挂断后一份，composer 真身
         // 和通话层按钮表就靠这两份原文。延迟一点等布局稳住。
         main.postDelayed({ runDiag(if (inCall) "in-call" else "after-call") }, 1200)
+        if (!inCall) reviveStuckWaits("after-call") // s277文字态发送直达
         kick(if (inCall) "in-call" else "after-call")
     }
 
@@ -497,6 +498,24 @@ object SendQueue {
      * 重发。未知条目先对账：对话里已经有这条尾巴就翻已送达、绝不发
      * 第二遍；确认没有才回队列。回调给一句人话，界面照着显示。
      */
+    /** s277等待型卡住自动复活:wait-timeout且从没点过发送的回队列。 */
+    fun reviveStuckWaits(why: String) {
+        var n = 0
+        synchronized(lock) {
+            for (e in entries) {
+                if (e.state == State.STUCK && e.clickedAt == 0L &&
+                    e.reason.startsWith("wait-timeout:")) {
+                    e.state = State.QUEUED; e.reason = ""; e.attempts = 0
+                    e.skipped = false; e.notBefore = 0; e.waitHits = 0
+                    waitSince.remove(e.id); n++
+                } else if (e.state == State.QUEUED && e.notBefore > 0) e.notBefore = 0
+            }
+            if (n > 0) persistLocked()
+        }
+        if (n > 0) { RunLog.i("送达", "等待卡住的" + n + "条自动回队列续发（" + why + "）")
+            notifyChanged(); kick("revive:" + why) }
+    }
+
     fun retry(id: String, cb: (String) -> Unit) {
         val state = synchronized(lock) { entries.firstOrNull { it.id == id }?.state }
         when (state) {
@@ -572,6 +591,8 @@ object SendQueue {
         val pend = entries.filter {
             it.state == State.QUEUED || it.state == State.SENDING || it.state == State.UNKNOWN }
         if (pend.isEmpty() || pageDead) return@synchronized false
+        // s277从没点过发送的条目不挡重载,防假通话页与队列互堵
+        if (pend.all { it.clickedAt == 0L }) return@synchronized false
         val now = System.currentTimeMillis()
         val oldestUnknown = pend.filter { it.state == State.UNKNOWN }
             .minOfOrNull { if (it.clickedAt > 0) it.clickedAt else it.createdAt }

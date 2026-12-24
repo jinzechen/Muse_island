@@ -447,7 +447,7 @@ class NailongSession(ctx: Context) : VoiceInteractionSession(ctx) {
             if (kbStable && kb != keyboardUp) {
                 keyboardUp = kb
                 // s276:键盘落下无通话不恢复通话麦,只释放残留(23:24造麦源头)
-                val callLive = FocusNotif.inCallNow || NailongPhase.callIntent
+                val callLive = WebCapsule.get(context).hasLiveCallForUi() // s277假通话不恢复页面麦
                 RunLog.i("键盘", if (kb) "键盘起来 ime=" + ime + "px，坞/能量条/底带让开，通话麦让给输入法"
                     else if (!callLive) "键盘落下，无通话不恢复通话麦，释放残留"
                     else if (inWeb) "键盘落下，网页态只留网页，通话麦恢复"
@@ -1138,7 +1138,8 @@ class NailongSession(ctx: Context) : VoiceInteractionSession(ctx) {
 
     private fun toggleRecording() {
         val ctx = context
-        val pause = !ShellService.userPaused
+        // s279录音键只切换被动监听:开着才关,关着点是明确开启
+        val pause = KeepAlive.isEnabled(context) && !AppPrefs.userPaused(context)
         RunLog.i("按钮", "你点了" + if (pause) "暂停录音" else "恢复录音")
         val i = Intent(ctx, ShellService::class.java).setAction(
             if (pause) ShellService.ACTION_PAUSE else ShellService.ACTION_RESUME)
@@ -1175,7 +1176,10 @@ class NailongSession(ctx: Context) : VoiceInteractionSession(ctx) {
                     readable && (f.isMd || text!!.trimStart().startsWith("#")) ->
                         pv.show(f.name, text!!)
                     readable -> pv.showText(f.name, text!!)
-                    f.isText -> addMsg("「" + f.name + "」预览没取到内容，点下载钮可直接下载。")
+                    // s278你自己上传的不给下载钮,失败话术也不提下载
+                    f.isText -> addMsg("「" + f.name + "」预览没取到内容" +
+                        if (f.mine) "，这是你上传的文件，我不回下载链接；点共享钮可用其他软件打开。"
+                        else "，点下载钮可直接下载。")
                     else -> previewWebFileBytes(f)
                 }
             }
@@ -1188,7 +1192,9 @@ class NailongSession(ctx: Context) : VoiceInteractionSession(ctx) {
         val pv = panel?.mdPreview ?: return
         WebCapsule.get(context).fetchFileBytes(f.name, f.url) { file ->
             if (file == null) {
-                pv.showInfo(f.name, "预览没取到内容（文件太大或网络问题）。\n点右上下载钮落 Download，或共享钮用其他软件打开。")
+                pv.showInfo(f.name, "预览没取到内容（文件太大或网络问题）。\n" +
+                    if (f.mine) "这是你上传的文件，我不回下载链接；点共享钮用其他软件打开。"
+                    else "点右上下载钮落 Download，或共享钮用其他软件打开。")
                 return@fetchFileBytes
             }
             Thread {
@@ -1327,15 +1333,18 @@ class NailongSession(ctx: Context) : VoiceInteractionSession(ctx) {
             NailongPhase.analyzingUntil = 0; analyzingSince = 0
         }
         val now = System.currentTimeMillis()
-        if (snap.inCall) { panel?.setCallEnded(false); dock?.setTextMode(false) }
-        if (prevInCall && !snap.inCall && showing && hideReason != "hangup-stay") {
+        // s277 有效通话要真连接证据，假 inCallNow 不把已结束翻回通话态
+        val effectiveInCall = snap.inCall &&
+            WebCapsule.get(context).hasLiveCallForUi()
+        if (effectiveInCall) { panel?.setCallEnded(false); dock?.setTextMode(false) }
+        if (prevInCall && !effectiveInCall && showing && hideReason != "hangup-stay") {
             // v50:通话自己结束也不自关,留文字态还能打字;点外面才收
             RunLog.i("通话", "通话自己结束了，页面留文字态不自关")
             panel?.setCallEnded(true); dock?.setTextMode(true)
             addMsg("通话已结束，可打字。想再通话点坞上的重新通话，点外面就收起。")
             armAutoHide()
         }
-        prevInCall = snap.inCall
+        prevInCall = effectiveInCall
         updateBanner()
     }
 
@@ -1435,6 +1444,8 @@ class NailongSession(ctx: Context) : VoiceInteractionSession(ctx) {
         // 放在入场动画和截图之前，面板先真在场再谈样子
         Surface.go(SurfaceState.PANEL, "长按唤醒", reenter = true)
         panel?.setCallEnded(false); dock?.setTextMode(false)
+        // s279打开长按页录音钮形态跟持久真状态走,不假装在录、不自动开
+        panel?.setRecordingPaused(!(KeepAlive.isEnabled(context) && !AppPrefs.userPaused(context)))
         IslandGate.setPagePresent(true, "长按页唤醒")
         IslandGate.setTempHidden(false, "长按页唤醒")
         shownAt = System.currentTimeMillis()
@@ -1494,10 +1505,13 @@ class NailongSession(ctx: Context) : VoiceInteractionSession(ctx) {
                 wc.clickCall(CallSource.AUTO_SWITCH)
             }
             WakeCallPolicy.Decision.TEXT_STALE -> {
-                // 本地说在通话却没人给过意图:多半上一通结束没读到跳变。
-                // 不设意图、不拨;心跳判死只清状态,真在通话照常展示
+                // s277 本地说在通话却没人给过意图：显示已结束进文字态，
+                // 禁恢复页面麦；心跳两轮空证据判死上闩清假状态。
+                // 真连接证据随后出现时 tick 会翻回通话态，不误杀。
                 NailongPhase.callIntent = false
-                RunLog.i("唤醒", "本地说在通话但没显式意图,不擅自重拨,心跳核实中")
+                panel?.setCallEnded(true); dock?.setTextMode(true)
+                wc.releasePageMicIfNoCall("TEXT_STALE假通话禁恢复麦")
+                RunLog.i("唤醒", "本地说在通话但没显式意图,显示已结束不恢复麦,心跳核实中")
             }
             WakeCallPolicy.Decision.TEXT -> {
                 // s118默认不自动通话:文字态,手动点坞上通话钮才拨;发送不被拨号闸挡

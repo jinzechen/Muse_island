@@ -227,6 +227,7 @@ object SendQueue {
         unknowns.forEachIndexed { i, id ->
             main.postDelayed({ reconcile(id) { } }, 600L + i * 400L)
         }
+        reviveStuckWaits("page-ready:" + why) // s277页面回来,等待卡住的自动续发
         kick("page-ready:" + why)
     }
 
@@ -274,6 +275,9 @@ object SendQueue {
         // 定案要的两个探针点：接通后一份、挂断后一份，composer 真身
         // 和通话层按钮表就靠这两份原文。延迟一点等布局稳住。
         main.postDelayed({ runDiag(if (inCall) "in-call" else "after-call") }, 1200)
+        // s277通话已结束文字态发送直达:假通话期等没输入框卡住的条目
+        // (从没点过发送)自动回队列,不等用户点重发;点过的UNKNOWN不碰
+        if (!inCall) reviveStuckWaits("after-call")
         kick(if (inCall) "in-call" else "after-call")
     }
 
@@ -532,6 +536,30 @@ object SendQueue {
 
     // ---------- 用户对条目的操作 ----------
 
+    /** s277等待型卡住自动复活:reason=wait-timeout:* 且 clickedAt=0
+     *  (从没点过发送,重发零重复风险)的STUCK回QUEUED并清冷却;
+     *  QUEUED的旧冷却一并清(条件已变)。点过的条目绝不自动重发。 */
+    fun reviveStuckWaits(why: String) {
+        var n = 0
+        synchronized(lock) {
+            for (e in entries) {
+                if (e.state == State.STUCK && e.clickedAt == 0L &&
+                    e.reason.startsWith("wait-timeout:")) {
+                    e.state = State.QUEUED; e.reason = ""; e.attempts = 0
+                    e.skipped = false; e.notBefore = 0; e.waitHits = 0
+                    waitSince.remove(e.id); n++
+                } else if (e.state == State.QUEUED && e.notBefore > 0) {
+                    e.notBefore = 0
+                }
+            }
+            if (n > 0) persistLocked()
+        }
+        if (n > 0) {
+            RunLog.i("送达", "等待卡住的" + n + "条自动回队列续发（" + why + "）")
+            notifyChanged(); kick("revive:" + why)
+        }
+    }
+
     /**
      * 重发。未知条目先对账：对话里已经有这条尾巴就翻已送达、绝不发
      * 第二遍；确认没有才回队列。回调给一句人话，界面照着显示。
@@ -611,6 +639,9 @@ object SendQueue {
         val pend = entries.filter {
             it.state == State.QUEUED || it.state == State.SENDING || it.state == State.UNKNOWN }
         if (pend.isEmpty() || pageDead) return@synchronized false
+        // s277从没点过发送的条目不挡重载:假通话页没输入框、队列等框、
+        // 重载被队列挡=互堵卡死。条目已落盘,重载后对账续发零重复
+        if (pend.all { it.clickedAt == 0L }) return@synchronized false
         val now = System.currentTimeMillis()
         val oldestUnknown = pend.filter { it.state == State.UNKNOWN }
             .minOfOrNull { if (it.clickedAt > 0) it.clickedAt else it.createdAt }

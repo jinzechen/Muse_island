@@ -381,7 +381,8 @@ data class CallEvidence(
     val levelAgeMs: Long,            // 电平包多久没来了，-1=从没来过
     val micZeroMs: Long,             // 包在来但麦电平精确为零多久了
     val holdOn: Boolean,
-    val micMuted: Boolean
+    val micMuted: Boolean,
+    val connectingGrace: Boolean = false  // 拨号/刚接通宽限：pc 还没建出来不判死
 )
 
 /**
@@ -405,6 +406,16 @@ object CallLiveness {
         if (e.micTracks.isNotEmpty() && e.micTracks.all { it == "ended" } && !pcConnected)
             return Verdict.DEAD to "麦轨全没了且连接不在"
         if (e.holdOn) return Verdict.LIVE to "用户暂停中，不判死"
+        // s277 假通话：挂断钮在但 pc 空+麦轨空+无电平，不是没证据，
+        // 是陈旧通话 UI 的硬死证据（装机重启恢复旧 DOM 实锤）。
+        // 拨号/连接宽限、近期电平在则只判可疑，真通话/重连不误杀：
+        // 重连时 pc 在 disconnected/connecting，不走空判这条。
+        if (pcs.isEmpty() && e.micTracks.isEmpty() &&
+            (e.levelAgeMs < 0 || e.levelAgeMs > LEVEL_STALE_MS)) {
+            return if (e.connectingGrace)
+                Verdict.SUSPECT to "空连接空麦轨无电平，连接宽限中先观察"
+            else Verdict.DEAD to "挂断钮在但无pc无麦轨无电平，陈旧通话UI"
+        }
         if (e.levelAgeMs > LEVEL_STALE_MS)
             return Verdict.SUSPECT to "电平包 " + e.levelAgeMs / 1000 + " 秒没来"
         if (!e.micMuted && e.micZeroMs > MIC_ZERO_MS &&
@@ -428,7 +439,9 @@ object DeadCallLatch {
                  micTracks: List<String>, dialing: Boolean): Boolean {
         if (latchAt <= 0L || !domInCall || dialing) return false
         val pcs = pcStates.filter { it.isNotEmpty() && it != "new" }
-        if (pcs.any { it == "connected" }) return false
+        // s277 真连接/重连中都解闩采信；空 pc+空麦轨的陈旧 DOM 继续抑制
+        if (pcs.any { it == "connected" || it == "connecting" ||
+                it == "checking" || it == "disconnected" }) return false
         if (pcs.isEmpty() && micTracks.any { it == "live" }) return false
         return true
     }
