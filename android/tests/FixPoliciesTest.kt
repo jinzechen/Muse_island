@@ -95,6 +95,15 @@ fun main() {
     check("没证据不判死",
         !DeadCallLatch.hardDead(true, emptyList(), emptyList()))
 
+    // s263 底部流几何：输入撑高不再压工具排
+    check("非键盘下边距坞座76dp", PanelFlow.contentBottomMarginDp(false, 12) == 76)
+    check("键盘下边距贴边8dp", PanelFlow.contentBottomMarginDp(true, 0) == 8)
+    for (h in listOf(52, 78, 104)) {
+        check("输入${h}dp非键盘装得下", PanelFlow.fits(449, 83, h, false, 12))
+        check("输入${h}dp键盘装得下", PanelFlow.fits(468, 79, h, true, 0))
+    }
+    check("堆高随输入实测走不写死",
+        PanelFlow.stackHeightDp(78, false) - PanelFlow.stackHeightDp(52, false) == 26)
     println("FixPoliciesTest checks=$checks failures=$failures")
     if (failures > 0) kotlin.system.exitProcess(1)
 }
