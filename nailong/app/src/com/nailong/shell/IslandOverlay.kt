@@ -102,6 +102,28 @@ class IslandOverlay(private val svc: AccessibilityService) {
     private var captionView: TextView? = null
     private var captionOn = false
     private var widthAnim: android.animation.ValueAnimator? = null
+    // s267胶囊形:背景drawable+当前半径,展开/收回半径过渡不跳变
+    private var pillBg: GradientDrawable? = null
+    private var curRadius = 0f
+    private var radiusAnim: android.animation.ValueAnimator? = null
+    private fun reduceMotion(): Boolean = try {
+        android.provider.Settings.Global.getFloat(svc.contentResolver,
+            android.provider.Settings.Global.ANIMATOR_DURATION_SCALE, 1f) == 0f
+    } catch (e: Exception) { false }
+    /** 半径过渡到目标(常态胶囊高/2四边R角,展开24dp),减动效直达。 */
+    private fun animateRadius(target: Float) {
+        val bg = pillBg ?: return
+        if (curRadius == target) return
+        radiusAnim?.cancel()
+        if (reduceMotion() || curRadius == 0f) { curRadius = target; bg.cornerRadius = target; return }
+        val from = curRadius
+        radiusAnim = android.animation.ValueAnimator.ofFloat(from, target).apply {
+            duration = 300
+            interpolator = android.view.animation.PathInterpolator(0.22f, 1f, 0.36f, 1f)
+            addUpdateListener { curRadius = it.animatedValue as Float; bg.cornerRadius = curRadius }
+            start()
+        }
+    }
     private val captionTick = Runnable { update() }
     private val statusExpiryTick = Runnable { update() }   // 90 秒到点回常态，不等下一次推送
     // s129/s130去抖:姿态稳定600ms才切、状态文字800ms、同文不重绘;
@@ -224,7 +246,7 @@ class IslandOverlay(private val svc: AccessibilityService) {
             cutCxStored = cutCx
             val x = geomStored?.x ?: (cutCx - dp(49))
             winParams?.let { wp ->
-                wp.x = x; wp.y = 0
+                wp.x = x; wp.y = geomStored?.topInset ?: 0
                 pill?.let { try { wm?.updateViewLayout(it, wp) } catch (ignored: Exception) {} }
             }
             touchParams?.let { tp ->
@@ -269,14 +291,19 @@ class IslandOverlay(private val svc: AccessibilityService) {
                 pill = pillView
                 pillView.orientation = LinearLayout.VERTICAL // 图案上、文字下方红线处
                 pillView.gravity = Gravity.CENTER_HORIZONTAL
-                // s266边框融状态栏:纯黑同挖孔、无描边无阴影、上贴顶下半圆
+                // s267椭圆胶囊:四边R角(半径=胶囊高/2),黑不透明+顶部受光微渐变
+                // +0.5dp keyline(液态玻璃边缘受光克制版,live-activities黑底+keyline)
                 val sbId0 = svc.resources.getIdentifier("status_bar_height", "dimen", "android")
                 val sbH0 = if (sbId0 > 0) svc.resources.getDimensionPixelSize(sbId0) else dp(47)
                 sbHStored = sbH0
-                val bg = GradientDrawable()
-                bg.setColor(0xFF000000.toInt())
-                val rB = sbH0 / 2f
-                bg.cornerRadii = floatArrayOf(0f,0f, 0f,0f, rB,rB, rB,rB)
+                val capH0 = IslandGeometryPolicy.capsuleHeight(sbH0, svc.resources.displayMetrics.density)
+                val bg = GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM,
+                    intArrayOf(0xFF1C1C1F.toInt(), 0xFF000000.toInt()))
+                curRadius = capH0 / 2f
+                bg.cornerRadius = curRadius // 四角同半径,不是上平下圆的梯形
+                bg.setStroke(maxOf(1, (0.5f * svc.resources.displayMetrics.density).toInt()),
+                    0x33FFFFFF)
+                pillBg = bg
                 pillView.background = bg
                 pillView.setPadding(0, 0, 0, 0)
                 pillView.clipChildren = true; pillView.clipToPadding = true // 形象不许画出边框
@@ -286,9 +313,10 @@ class IslandOverlay(private val svc: AccessibilityService) {
                 avatarView.contentDescription = "奶龙"
                 val topRow = LinearLayout(ctx); topRowView = topRow; topRow.orientation = LinearLayout.HORIZONTAL
                 topRow.gravity = Gravity.CENTER_VERTICAL
-                topRow.setPadding(dp(6), 0, dp(8), 0)
-                topRow.clipChildren = true; topRow.clipToPadding = true
                 val avatarPx = IslandGeometryPolicy.avatarSize(sbH0, svc.resources.displayMetrics.density)
+                // 同心边距:左距=(胶囊高-形象)/2,与上下距相等(live-activities同心放置)
+                topRow.setPadding(((capH0 - avatarPx) / 2).coerceAtLeast(dp(4)), 0, dp(10), 0)
+                topRow.clipChildren = true; topRow.clipToPadding = true
                 topRow.addView(avatarView, LinearLayout.LayoutParams(avatarPx, avatarPx).apply { gravity = Gravity.CENTER_VERTICAL }) // s266左龙完全在状态栏内
                 val spacerView = View(ctx); spacer = spacerView
                 topRow.addView(spacerView, LinearLayout.LayoutParams(dp(26), dp(1))) // spacer正对挖孔,宽由算法定
@@ -298,11 +326,14 @@ class IslandOverlay(private val svc: AccessibilityService) {
                 callView.setVoiceGated(true)   // 口型第一档：下行出声才动，布局不动
                 callView.visibility = View.GONE
                 topRow.addView(callView, LinearLayout.LayoutParams(avatarPx, avatarPx).apply { gravity = Gravity.CENTER_VERTICAL })
-                pillView.addView(topRow, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, sbH0)) // s266行高=状态栏高
+                pillView.addView(topRow, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, capH0)) // s267行高=胶囊高
                 val labelView = TextView(ctx)
                 label = labelView
-                labelView.setTextColor(0xFFFFFFFF.toInt())
-                labelView.textSize = 12f
+                labelView.setTextColor(0xFFF5F5F7.toInt())
+                labelView.textSize = 12.5f
+                labelView.typeface = android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.NORMAL)
+                labelView.letterSpacing = 0.01f
+                labelView.includeFontPadding = false // 光学居中,不贴上/下沿
                 labelView.maxLines = 1
                 labelView.ellipsize = android.text.TextUtils.TruncateAt.END
                 labelView.gravity = Gravity.CENTER_VERTICAL or Gravity.START
@@ -323,9 +354,9 @@ class IslandOverlay(private val svc: AccessibilityService) {
                 val windowManager =
                     ctx.getSystemService(Context.WINDOW_SERVICE) as WindowManager
                 wm = windowManager
-                val islandW = dp(132) // s266初值,update按算法定宽
+                val islandW = dp(132) // 初值,update按算法定宽
                 val p = WindowManager.LayoutParams(
-                    islandW, sbH0, // 窗高硬锁=状态栏高,常态不超出1px(展开字幕/面板时update临时放开)
+                    islandW, capH0, // s267窗高=胶囊高,上下各留4dp全在状态栏内
                     WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
                     WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
                             or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE // 显示窗穿透,不挡搜索框
@@ -353,9 +384,8 @@ class IslandOverlay(private val svc: AccessibilityService) {
                 if (android.os.Build.VERSION.SDK_INT >= 30)
                     p.layoutInDisplayCutoutMode =
                         WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
-                // 对准前置摄像头挖孔：上移到状态栏岛位置（窗口默认被状态栏顶下来）
                 val sbH = sbHStored
-                p.y = 0 // s266边框贴顶,底边=状态栏下沿
+                p.y = geom0.topInset // s267胶囊上留白4dp,底边距状态栏下沿4dp
                 winParams = p; cutCxStored = cutCx
                 windowManager.addView(pillView, p)
                 // 透明触摸带:宽同岛、高=状态栏高,底边正好停在内容区上沿。
@@ -365,8 +395,17 @@ class IslandOverlay(private val svc: AccessibilityService) {
                 tv.isClickable = true; tv.isLongClickable = true
                 tv.contentDescription = "灵动岛：点奶龙放音效，点中间开长按页对话"
                 tv.setOnTouchListener { _, e ->
-                    if (e.actionMasked == android.view.MotionEvent.ACTION_DOWN) {
-                        downRawX = e.rawX; downRawY = e.rawY
+                    when (e.actionMasked) {
+                        android.view.MotionEvent.ACTION_DOWN -> {
+                            downRawX = e.rawX; downRawY = e.rawY
+                            // s267按压反馈:胶囊轻缩0.97,苹果式触感(motion简短精确)
+                            if (!reduceMotion()) pill?.animate()?.scaleX(0.97f)?.scaleY(0.97f)
+                                ?.setDuration(120)?.start()
+                        }
+                        android.view.MotionEvent.ACTION_UP,
+                        android.view.MotionEvent.ACTION_CANCEL ->
+                            pill?.animate()?.scaleX(1f)?.scaleY(1f)?.setDuration(260)
+                                ?.setInterpolator(android.view.animation.PathInterpolator(0.22f, 1f, 0.36f, 1f))?.start()
                     }
                     false   // 只记落点，点击/长按照常走
                 }
@@ -532,7 +571,14 @@ class IslandOverlay(private val svc: AccessibilityService) {
                     // 全应用唯一一处 CALL_GLANCE：岛右槽。长按页和大图
                     // 继续播官方 CALL，接缝不上 220dp 大图
                     callView.setClip(AvatarClip.CALL_GLANCE)
-                    if (callView.visibility != View.VISIBLE) callView.visibility = View.VISIBLE
+                    if (callView.visibility != View.VISIBLE) {
+                        callView.visibility = View.VISIBLE
+                        if (!reduceMotion()) { // s267右龙缩放淡入,不硬跳
+                            callView.alpha = 0f; callView.scaleX = 0.8f; callView.scaleY = 0.8f
+                            callView.animate().alpha(1f).scaleX(1f).scaleY(1f).setDuration(220)
+                                .setInterpolator(android.view.animation.PathInterpolator(0.22f, 1f, 0.36f, 1f)).start()
+                        }
+                    }
                 } else if (callView.visibility != View.GONE) callView.visibility = View.GONE
                 callView.setActive(screenOn && showCall)
             }
@@ -543,8 +589,14 @@ class IslandOverlay(private val svc: AccessibilityService) {
             val t = textGate.offer(snap.statusText, System.currentTimeMillis())
             // 官网状态过过期规矩后的那一句，旧值到点退回「奶龙」;s130文字800ms去抖
             val labelView = label
-            if (labelView != null && t != labelView.text.toString())
-                labelView.text = t // GlanceCaps补空格：文字推到摄像头右侧，图案不动
+            if (labelView != null && t != labelView.text.toString()) {
+                labelView.text = t
+                if (!reduceMotion()) { // s267状态字淡入上移,不硬切
+                    labelView.alpha = 0.35f; labelView.translationY = dp(2).toFloat()
+                    labelView.animate().alpha(1f).translationY(0f).setDuration(180)
+                        .setInterpolator(android.view.animation.PathInterpolator(0.22f, 1f, 0.36f, 1f)).start()
+                }
+            }
             val mayExpand = IslandGate.islandMayExpand   // !tempHidden && !pagePresent
             val panel = taskPanel
             if (panel != null) {
@@ -588,7 +640,8 @@ class IslandOverlay(private val svc: AccessibilityService) {
                 captionOn = wantCaption
                 // 字幕期间形象行/状态文字锁原始内宽142dp居中:岛中心对挖孔,
                 // 所以两者屏幕位置跟常态完全一致,只有胶囊底色长出来
-                topRowView?.let { it.layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, sbHStored) }
+                topRowView?.let { it.layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT,
+                    IslandGeometryPolicy.capsuleHeight(sbHStored, svc.resources.displayMetrics.density)) }
                 Log.i(TAG, "caption " + if (captionOn) "expand" else "collapse")
             }
             // 任务面板居中长状:展开240dp宽居中对挖孔,收起150dp;字幕320dp优先
@@ -607,22 +660,26 @@ class IslandOverlay(private val svc: AccessibilityService) {
                 label?.let { if (it.layoutParams.width != geom.labelWidth)
                     it.layoutParams = LinearLayout.LayoutParams(geom.labelWidth, LinearLayout.LayoutParams.MATCH_PARENT) }
                 pv.setPadding(0, 0, 0, 0)
-                // 常态窗高硬锁状态栏高;仅字幕/任务面板临时展开才向下长,收回立即锁回
-                val wantH = if (captionOn || (expanded && mayExpand))
-                    WindowManager.LayoutParams.WRAP_CONTENT else sbHStored
-                if (wp.height != wantH) { wp.height = wantH; wp.y = 0
+                // s267常态窗=胶囊(高capH,y=上留白);展开向下长,半径过渡24dp四边R角
+                val isExpandedNow = captionOn || (expanded && mayExpand)
+                animateRadius(geom.cornerRadius)
+                val wantH = if (isExpandedNow)
+                    WindowManager.LayoutParams.WRAP_CONTENT else geom.capsuleHeight
+                if (wp.height != wantH || wp.y != geom.topInset) {
+                    wp.height = wantH; wp.y = geom.topInset
                     try { wmm.updateViewLayout(pv, wp) } catch (ignored: Exception) {} }
                 val wantW = widthGate.offer(geom.width, System.currentTimeMillis())
                 if ((wp.width != wantW || wp.x != geom.x) && widthAnim?.isRunning != true) {
                     val fromW = wp.width; val fromX = wp.x
                     widthAnim?.cancel()
                     widthAnim = android.animation.ValueAnimator.ofFloat(0f, 1f).apply {
-                        duration = 250
-                        interpolator = android.view.animation.DecelerateInterpolator()
+                        // s267近弹簧ease-out形变,减动效直达
+                        duration = if (reduceMotion()) 0 else 380
+                        interpolator = android.view.animation.PathInterpolator(0.22f, 1f, 0.36f, 1f)
                         addUpdateListener { a ->
                             val f = a.animatedValue as Float
                             wp.width = (fromW + (wantW - fromW) * f).toInt()
-                            wp.x = (fromX + (geom.x - fromX) * f).toInt(); wp.y = 0
+                            wp.x = (fromX + (geom.x - fromX) * f).toInt(); wp.y = geom.topInset
                             try { wmm.updateViewLayout(pv, wp) } catch (ignored: Exception) {}
                         }
                         addListener(object : android.animation.AnimatorListenerAdapter() {

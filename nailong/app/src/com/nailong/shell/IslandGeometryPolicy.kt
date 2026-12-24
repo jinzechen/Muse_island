@@ -1,8 +1,9 @@
 package com.nailong.shell
 
 /**
- * s266 岛融状态栏几何算法（纯逻辑，不碰 Android，桩测可直跑）。
- * 常态边框完全在状态栏高度内：y=0、高=状态栏高、底边不垂进内容区。
+ * s266 岛融状态栏几何 + s267 椭圆胶囊（纯逻辑，不碰 Android，桩测可直跑）。
+ * 常态是真胶囊：高=状态栏高-8dp、上下各留4dp、四角半径=高/2，
+ * 完全在状态栏内不垂进内容区（v82 上平下圆像梯形，用户要四边R角）。
  * 内容分居摄像头两侧（HIG live-activities Compact：贴紧摄像头、尽量窄、
  * 不遮状态栏关键信息）：左龙贴挖孔左侧，状态字在挖孔右侧同行，
  * 右龙通话时在字右侧；spacer 正对挖孔，字永不压摄像头。
@@ -10,13 +11,22 @@ package com.nailong.shell
  */
 object IslandGeometryPolicy {
     data class Geom(val x: Int, val width: Int, val height: Int,
-                    val labelWidth: Int, val spacerWidth: Int, val avatarSize: Int)
+                    val labelWidth: Int, val spacerWidth: Int, val avatarSize: Int,
+                    val capsuleHeight: Int, val topInset: Int, val cornerRadius: Float)
 
-    /** 形象直径硬钳制:不超过状态栏高减上下各7dp边距,封顶24dp。
-     *  本机状态栏152px/47dp -> 24dp,上下各留约11.5dp,形象完全在状态栏内。 */
+    /** 胶囊高:状态栏高减上下各4dp留白。本机152px/46.7dp->约38.7dp,
+     *  近苹果Compact 36.67pt(live-activities Specifications)。 */
+    fun capsuleHeight(statusBarH: Int, density: Float): Int {
+        fun dp(v: Int) = (v * density).toInt()
+        return (statusBarH - dp(8)).coerceAtLeast(dp(28))
+    }
+    fun topInset(statusBarH: Int, density: Float): Int =
+        ((statusBarH - capsuleHeight(statusBarH, density)) / 2).coerceAtLeast(0)
+
+    /** 形象直径:封顶26dp且不超胶囊高减12dp,上下同心边距约6.4dp。 */
     fun avatarSize(statusBarH: Int, density: Float): Int {
         fun dp(v: Int) = (v * density).toInt()
-        return minOf(dp(24), statusBarH - dp(14)).coerceAtLeast(dp(16))
+        return minOf(dp(26), capsuleHeight(statusBarH, density) - dp(12)).coerceAtLeast(dp(16))
     }
 
     fun compute(screenW: Int, statusBarH: Int, cutLeft: Int, cutRight: Int,
@@ -25,13 +35,18 @@ object IslandGeometryPolicy {
         fun dp(v: Int) = (v * density).toInt()
         val cutW = (cutRight - cutLeft).coerceAtLeast(dp(18))
         val spacer = cutW + dp(4)
-        if (expandedWidthPx > 0) { // 字幕/面板临时展开：居中对挖孔向下长
+        val capH = capsuleHeight(statusBarH, density)
+        val inset = topInset(statusBarH, density)
+        if (expandedWidthPx > 0) { // 字幕/面板临时展开：居中对挖孔向下长,四边24dp R角
             val w = expandedWidthPx.coerceAtMost(screenW - dp(16))
             val cx = (cutLeft + cutRight) / 2
             return Geom((cx - w / 2).coerceAtLeast(dp(8)), w, statusBarH,
-                dp(if (inCall) 42 else 68), spacer, avatarSize(statusBarH, density))
+                dp(if (inCall) 42 else 68), spacer, avatarSize(statusBarH, density),
+                capH, inset, dp(24).toFloat())
         }
-        val avatar = avatarSize(statusBarH, density); val gap = dp(2); val padL = dp(6); val padR = dp(8)
+        val avatar = avatarSize(statusBarH, density); val gap = dp(2)
+        val padL = ((capH - avatar) / 2).coerceAtLeast(dp(4)) // 同心:左距=上下距
+        val padR = dp(10)
         val labelMax = dp(if (inCall) 42 else 68)
         var labelW = textMeasuredW.coerceIn(dp(20), labelMax)
         val leftExtent = padL + avatar + gap
@@ -45,6 +60,7 @@ object IslandGeometryPolicy {
         }
         val x = (cutLeft - leftExtent).coerceAtLeast(dp(84)) // 左不碰时间/通知
         val width = (cutRight + rightExtent) - x
-        return Geom(x, width, statusBarH, labelW, spacer, avatar)
+        // 常态半径=胶囊高/2:四边全R角的椭圆胶囊,不是上平下圆
+        return Geom(x, width, statusBarH, labelW, spacer, avatar, capH, inset, capH / 2f)
     }
 }
