@@ -70,7 +70,6 @@ object PanelMetrics {
     const val SHEET_FRACTION = 0.54f // Siri紧凑底卡约半屏
     const val DOCK_H_DP = 68 // s154
     const val DOCK_BOTTOM_DP = 10 // s154     // 距 bottomBase
-    const val INPUT_H_DP = 52 // s154
     const val GAP_DP = 10
     const val WEB_ENERGY_H_DP = 56   // 网页态坞上方能量条的条带,网页下沿让出它
 
@@ -287,17 +286,16 @@ class NailongPanel(ctx: Context, private val actions: PanelActions) : FrameLayou
         val send = iconOnlyButton(ctx, "send", "发送", NailongColors.YELLOW, Color.BLACK, iconDp = 22, stroke = 0)
         send.setOnClickListener { pressFeedback(it, actions.onInteract); submitInput() }
         inputRow.addView(send, LinearLayout.LayoutParams(dp(44), dp(44)))
-        addView(inputRow, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
-            gravity = Gravity.BOTTOM; leftMargin = dp(16); rightMargin = dp(16)
+        // s263 输入胶囊进 content 列尾，不再锚底 overlay+手算预留：
+        // 旧写法按写死 52dp 给 content 留位，输入撑高（两行草稿实测
+        // 78dp）差出的部分压住工具排只剩弧边，键盘落下 layoutContent
+        // 还会把实测修正覆盖回写死值。进流后高度实测、对话 weight
+        // 让位，结构上不可能重叠。左右对齐靠 content padding 16dp。
+        content.addView(inputRow, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+            topMargin = dp(PanelFlow.INPUT_GAP_DP)
         })
-        inputRow.addOnLayoutChangeListener { _, _, top, _, bottom, _, oTop, _, oBottom ->
-            if (bottom - top != oBottom - oTop) { // 输入长高，对话让位同步
-                val clp = content.layoutParams as LayoutParams
-                val ilp = inputRow.layoutParams as LayoutParams
-                clp.bottomMargin = ilp.bottomMargin + (bottom - top) + dp(6)
-                content.layoutParams = clp
-            }
-        }
         addView(mdPreview, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
         mdPreview.onClose = { mdPreview.hide() }
         layoutContent(keyboard = false, sheetBottomGap = dp(8))
@@ -369,15 +367,12 @@ class NailongPanel(ctx: Context, private val actions: PanelActions) : FrameLayou
         (avatar.layoutParams as LinearLayout.LayoutParams).apply {
             width = dp(if (keyboard) 44 else 48); height = width // s154
         }
-        // 坞在面板外面，面板底部给它留座：输入锚在坞正上方，内容再让开输入
-        val dockTopFromSheetBottom = dp(PanelMetrics.DOCK_BOTTOM_DP + PanelMetrics.DOCK_H_DP) -
-            sheetBottomGap
-        val inputLp = inputRow.layoutParams as LayoutParams
-        inputLp.bottomMargin = if (keyboard) dp(8)
-            else dockTopFromSheetBottom + dp(PanelMetrics.GAP_DP)
-        inputRow.layoutParams = inputLp
+        // s263 输入已在 content 列尾：下边距只给坞留座（键盘态贴
+        // 键盘 8dp），数值与旧输入胶囊下边距同数，胶囊底边不跳。
+        // sheetBottomGap 是 px，PanelFlow 吃 dp，先换算。
+        val gapDp = (sheetBottomGap / resources.displayMetrics.density).toInt()
         val contentLp = content.layoutParams as LayoutParams
-        contentLp.bottomMargin = inputLp.bottomMargin + dp(PanelMetrics.INPUT_H_DP + 6)
+        contentLp.bottomMargin = dp(PanelFlow.contentBottomMarginDp(keyboard, gapDp))
         content.layoutParams = contentLp
         requestLayout()
     }

@@ -484,3 +484,32 @@ object WavePolicy {
         else -> State.LIVE
     }
 }
+
+/**
+ * s263 长按页底部流几何。输入胶囊进 content 纵向列后，高度实测、
+ * 对话 weight 让位；这里只钉纯数：内容下边距（坞座/键盘贴边）与
+ * 工具排+输入的堆高。旧写法按写死 52dp 预留，输入撑到 78dp 时
+ * 差出的 26dp 压住 48dp 工具排，只剩弧边（2026-12-24 截图实证）。
+ */
+object PanelFlow {
+    const val ACTION_ROW_H_DP = 48
+    const val INPUT_GAP_DP = 6
+    const val DOCK_SEAT_DP = 10 + 68   // DOCK_BOTTOM + DOCK_H
+    const val GAP_DP = 10
+
+    /** content 下边距：键盘态贴键盘 8dp；非键盘给通话坞留座+间隙。 */
+    fun contentBottomMarginDp(keyboard: Boolean, sheetBottomGapDp: Int): Int =
+        if (keyboard) 8 else DOCK_SEAT_DP - sheetBottomGapDp + GAP_DP
+
+    /** 能量条+工具排+间隙+输入的堆高；键盘态前两排 GONE 不占。 */
+    fun stackHeightDp(inputHeightDp: Int, keyboard: Boolean): Int =
+        (if (keyboard) 0 else 36 + 2 + ACTION_ROW_H_DP + 4) +
+            INPUT_GAP_DP + inputHeightDp
+
+    /** 固定区+堆高+下边距装得进面板，对话区剩多少都行但不能为负。 */
+    fun fits(panelHeightDp: Int, fixedAboveChatDp: Int,
+             inputHeightDp: Int, keyboard: Boolean,
+             sheetBottomGapDp: Int): Boolean =
+        fixedAboveChatDp + stackHeightDp(inputHeightDp, keyboard) +
+            contentBottomMarginDp(keyboard, sheetBottomGapDp) <= panelHeightDp
+}
