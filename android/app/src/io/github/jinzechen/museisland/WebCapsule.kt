@@ -1432,9 +1432,11 @@ class WebCapsule private constructor(c: Context) {
                 // 都是横移 48dp+，以前全被全屏横滑判成退出、给网页补
                 // CANCEL，选区当场没了。页面报了选字/编辑中就让行，
                 // 退出还有边缘带、坞、返回键三条路。
-                if (selectionActive || editableFocused) return null
+                if (selectionActive) return null
                 val ax = kotlin.math.abs(dx); val ay = kotlin.math.abs(dy)
                 val sx = downX / d; val sy = downY / d
+                if (hDp > 0 && sy >= topDp + hDp - 64f && dy <= -64f && ay >= 1.8f * ax) return "底部边缘上滑"
+                if (editableFocused) return null
                 // 边缘带快认：离左右边 72dp 内，朝里 16dp 成立
                 val band = EdgeGestures.bandOf(sx, widthDp)
                 if (band != null && EdgeGestures.judge(band, dx, dy) ==
@@ -1443,8 +1445,6 @@ class WebCapsule private constructor(c: Context) {
                 if (ax >= 72f && ax >= 1.6f * ay) return if (dx > 0) "全屏左→右" else "全屏右→左"
                 // 误退收窄：只认最底部边缘 40dp 内起手（导航行/输入框
                 // 一带，正常滚动不在这起手）+上移 64dp+纵向 2.2 倍
-                if (hDp > 0 && sy >= topDp + hDp - 28f && dy <= -96f &&
-                    ay >= 2.2f * ax) return "底部边缘上滑"
                 return null
             }
             when (e.actionMasked) {

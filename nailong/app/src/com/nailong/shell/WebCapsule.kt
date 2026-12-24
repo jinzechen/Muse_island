@@ -1307,7 +1307,8 @@ class WebCapsule private constructor(c: Context) {
     private fun applyInsetMargin() {
         val wv = web ?: return
         val lp = wv.layoutParams as? android.widget.FrameLayout.LayoutParams ?: return
-        val topInset = webTopInsetPx(); lastTopInsetPx = topInset
+        // s265键盘起时顶格:顶内缩清零,页面往上做大;键盘落恢复避岛
+        val topInset = if (webBottomInsetPx > 0) 0 else webTopInsetPx(); lastTopInsetPx = topInset
         if (lp.topMargin != topInset || lp.bottomMargin != webBottomInsetPx) {
             lp.topMargin = topInset
             lp.bottomMargin = webBottomInsetPx
@@ -1391,7 +1392,7 @@ class WebCapsule private constructor(c: Context) {
         wv.layoutParams = android.widget.FrameLayout.LayoutParams(
             android.widget.FrameLayout.LayoutParams.MATCH_PARENT,
             android.widget.FrameLayout.LayoutParams.MATCH_PARENT).apply {
-            topMargin = webTopInsetPx(); bottomMargin = webBottomInsetPx }
+            topMargin = if (webBottomInsetPx > 0) 0 else webTopInsetPx(); bottomMargin = webBottomInsetPx }
         wm.updateViewLayout(root, p)
         // exclusion 照样设，免费的：探针判断 HyperOS 大概率不认（左右边缘
         // 归小米 FSG），认了是赚、不认不亏，正确性不押在它身上。AOSP 每边
@@ -1467,9 +1468,13 @@ class WebCapsule private constructor(c: Context) {
                 // 横移 48dp+，以前全被全屏横滑判成退出、给网页补
                 // CANCEL，选区当场没了。页面报了选字/编辑中就让行，
                 // 退出还有边缘带、坞、返回键三条路。
-                if (selectionActive || editableFocused) return null
+                if (selectionActive) return null
                 val ax = kotlin.math.abs(dx); val ay = kotlin.math.abs(dy)
                 val sx = downX / d; val sy = downY / d
+                // s265:底部上滑单独放行,editableFocused只让行横滑(旧写法全堵死上滑)
+                if (hDp > 0 && sy >= topDp + hDp - 64f && dy <= -64f &&
+                    ay >= 1.8f * ax) return "底部边缘上滑"
+                if (editableFocused) return null
                 // 边缘带快认:离左右边72dp内,朝里16dp成立(原判定表)
                 val band = EdgeGestures.bandOf(sx, widthDp)
                 if (band != null && EdgeGestures.judge(band, dx, dy) ==
@@ -1481,8 +1486,7 @@ class WebCapsule private constructor(c: Context) {
                 // v32收窄:底部160dp区太宽,正常上滑看内容误触发退出
                 // (用户20:15反馈)。只认最底部边缘40dp内起手(导航行/
                 // 输入框一带,正常滚动不在这起手)+上移64dp+纵向2.2倍。
-                if (hDp > 0 && sy >= topDp + hDp - 28f && dy <= -96f &&
-                    ay >= 2.2f * ax) return "底部边缘上滑"
+                // s265 底部上滑已在 editableFocused 让行前判定
                 return null
             }
             when (e.actionMasked) {

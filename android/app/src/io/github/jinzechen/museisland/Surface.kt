@@ -164,7 +164,7 @@ class SinglePageGuard {
  * UI 手势冲突、tap 仍是激活控件。
  */
 object EdgeGestures {
-    const val EDGE_DP = 36f // v43 学AOSP EdgeBack:边缘带窄(系统约一指宽),72太敏感误退          // 离边这么宽起手都算判定带
+    const val EDGE_DP = 20f // v43 学AOSP EdgeBack:边缘带窄(系统约一指宽),72太敏感误退          // 离边这么宽起手都算判定带
     const val SLOP_DP = 6f           // 位移过这个数开始判方向
     const val CLAIM_DP = 32f // v50:18dp只进跟手预览不锁方向,32dp才认领(官方黑色滑动按钮逻辑)
     const val AXIS_RATIO = 1.5f // v50 轴比收紧,正常滚动/斜滑不误退

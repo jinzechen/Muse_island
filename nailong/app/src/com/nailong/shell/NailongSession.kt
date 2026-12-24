@@ -296,7 +296,7 @@ class NailongSession(ctx: Context) : VoiceInteractionSession(ctx) {
         // 网页态原生边缘带:左右各 28dp 透明带,触摸先到会话层,
         // 不等 WebView(旧路被 HyperOS 全面屏手势吃掉,四向滑退不出)。
         // 只在网页态可见并进触摸区,判定复用 EdgeGestures 一张表。
-        val stripW = dp(36) // v45 s57 边缘带收窄到系统全面屏手势宽,不抢正常触摸 // v31:19:53日志左带零DOWN、右带x363-372才成立,40仍被FSG吃,加宽到56
+        val stripW = dp(20) // s265 发送键退出判定带 // v45 s57 边缘带收窄到系统全面屏手势宽,不抢正常触摸 // v31:19:53日志左带零DOWN、右带x363-372才成立,40仍被FSG吃,加宽到56
         val onEdgeClaim = {
             if (Surface.current == SurfaceState.WEB)
                 Surface.go(SurfaceState.PANEL, "原生边缘带朝里滑")

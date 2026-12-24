@@ -170,7 +170,7 @@ object EdgeGestures {
     // 且bandOf判带外整串放行,斜一点又被1.5轴比/ay>ax早拒。判定带加宽到
     // 56dp(WebView监听覆盖29-56dp起手),门槛降到16dp赶在FSG抢走前成立,
     // 轴比放宽1.15,纵向明显占优才拒。
-    const val EDGE_DP = 36f // v43 学AOSP EdgeBack:边缘带窄(系统约一指宽),72太敏感误退          // 离边这么宽起手都算奶龙判定带
+    const val EDGE_DP = 20f // s265:36dp吃发送键(离边25-31dp,真机日志x362-368),收窄到系统20dp          // 离边这么宽起手都算奶龙判定带
     const val SLOP_DP = 6f           // 位移过这个数开始判方向
     const val CLAIM_DP = 32f // v50:18dp只进跟手预览不锁方向,32dp才认领(官方黑色滑动按钮逻辑)
     const val AXIS_RATIO = 1.5f // v50 轴比收紧,正常滚动/斜滑不误退

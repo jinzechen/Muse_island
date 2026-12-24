@@ -270,14 +270,14 @@ class IslandOverlay(private val svc: AccessibilityService) {
                 bg.cornerRadius = dp(27).toFloat()
                 bg.setStroke(dp(1), 0x59FFFFFF)
                 pillView.background = bg
-                pillView.setPadding(dp(4), dp(6), dp(4), dp(3)) // 形象往下一点
+                pillView.setPadding(dp(4), dp(2), dp(4), dp(2)) // s265紧凑岛缩进状态栏
                 pillView.elevation = dp(10).toFloat()
                 val avatarView = AvatarVideoView(ctx) // 本地原素材硬解循环,圆裁在视图里
                 avatar = avatarView
                 avatarView.contentDescription = "奶龙"
                 val topRow = LinearLayout(ctx); topRowView = topRow; topRow.orientation = LinearLayout.HORIZONTAL
                 topRow.gravity = Gravity.CENTER_VERTICAL
-                topRow.addView(avatarView, LinearLayout.LayoutParams(dp(48), dp(48))) // 左:工作形象,位置不变
+                topRow.addView(avatarView, LinearLayout.LayoutParams(dp(32), dp(32))) // s265岛缩小不挡内容
                 val spacerView = View(ctx); spacer = spacerView
                 topRow.addView(spacerView, LinearLayout.LayoutParams(0, dp(1), 1f)) // 中间空隙正对挖孔
                 // 右:实时对话形象,与左同存在(2026-12-21 03:33用户定);非通话隐藏,左图/文字排版不动
@@ -285,13 +285,13 @@ class IslandOverlay(private val svc: AccessibilityService) {
                 callView.contentDescription = "奶龙通话"
                 callView.setVoiceGated(true)   // 口型第一档：下行出声才动，布局不动
                 callView.visibility = View.GONE
-                topRow.addView(callView, LinearLayout.LayoutParams(dp(48), dp(48)))
+                topRow.addView(callView, LinearLayout.LayoutParams(dp(32), dp(32)))
                 pillView.addView(topRow, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
                 val labelView = TextView(ctx)
                 label = labelView
                 labelView.setTextColor(0xFFFFFFFF.toInt())
-                labelView.textSize = 14f
-                labelView.maxLines = 2
+                labelView.textSize = 11f // s265
+                labelView.maxLines = 1 // s265单行缩进状态栏
                 labelView.ellipsize = android.text.TextUtils.TruncateAt.END
                 labelView.gravity = Gravity.CENTER
                 val lp = LinearLayout.LayoutParams(
@@ -314,7 +314,7 @@ class IslandOverlay(private val svc: AccessibilityService) {
                 val windowManager =
                     ctx.getSystemService(Context.WINDOW_SERVICE) as WindowManager
                 wm = windowManager
-                val islandW = dp(150) // 固定宽，不再被wrap压到头像宽致文字截断/偏左
+                val islandW = dp(132) // s265岛调小 // 固定宽，不再被wrap压到头像宽致文字截断/偏左
                 val p = WindowManager.LayoutParams(
                     islandW, WindowManager.LayoutParams.WRAP_CONTENT,
                     WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
