@@ -210,3 +210,36 @@ object PanelFlow {
         fixedAboveChatDp + stackHeightDp(inputHeightDp, keyboard) +
             contentBottomMarginDp(keyboard, sheetBottomGapDp) <= panelHeightDp
 }
+
+/**
+ * s264 长按唤醒拨号判定。病根：onShow 先看本地 inCallNow，陈旧为真
+ * 就设通话意图，心跳判死后僵尸重拨不查开关/意图来源——开关关着
+ * 也能自动拨（2026-12-24 08:17 用户反馈）。规矩：长按只开页，拨号
+ * 只认亲手点通话/重拨，或自动通话开关开着；陈旧在通话状态只许
+ * 清状态，不许凭它重拨。
+ */
+object WakeCallPolicy {
+    enum class Decision { RESUME, AUTO_DIAL, TEXT, TEXT_STALE }
+
+    fun decide(inCallNow: Boolean, callIntentBefore: Boolean,
+               autoCall: Boolean): Decision = when {
+        // 真通话收起成岛再回页：意图是亲手/开关之前给的，恢复
+        inCallNow && callIntentBefore -> Decision.RESUME
+        // 本地说在通话却没人给过意图：陈旧状态，不设意图不拨
+        inCallNow -> Decision.TEXT_STALE
+        autoCall -> Decision.AUTO_DIAL
+        else -> Decision.TEXT
+    }
+
+    /** 僵尸判死后能不能自动重拨：显式意图是硬闸，陈旧状态不算。 */
+    fun canZombieRedial(showing: Boolean, explicitIntent: Boolean,
+                        userEnded: Boolean, redials: Int): Boolean =
+        showing && explicitIntent && !userEnded && redials < 2
+
+    /** 自动来源拨号的纵深防御：开关关着一律拒绝，亲手来源不查开关。 */
+    fun autoSourceAllowed(source: CallSource, autoCall: Boolean): Boolean =
+        source == CallSource.MANUAL_REDIAL || autoCall
+}
+
+/** 拨号来源。亲手与自动分开，自动来源必须过开关闸。 */
+enum class CallSource { MANUAL_REDIAL, AUTO_SWITCH, PROCESS_RESTORE }

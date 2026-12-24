@@ -343,7 +343,7 @@ class AssistantSession(ctx: Context) : VoiceInteractionSession(ctx) {
             onRedial = {
                 RunLog.i("按钮", "你点了重新通话（挂断留页文字态）")
                 panel?.setCallEnded(false); dock?.setTextMode(false)
-                WebCapsule.get(context).clickCall()
+                WebCapsule.get(context).clickCall(CallSource.MANUAL_REDIAL)
             },
             onExpand = {
                 // 坞身点击或上滑回长按页（15:49 那个「只剩坞、没回路」的补法）
@@ -1394,17 +1394,31 @@ class AssistantSession(ctx: Context) : VoiceInteractionSession(ctx) {
                 }
             }, 240)
         }
-        if (IslandState.inCallNow) {
-            IslandPhase.callIntent = true
-            RunLog.i("唤醒", "回页面，通话还活着，不重拨")
-        } else if (AppPrefs.autoCall(context)) {
-            RunLog.i("唤醒", "激活自动通话开着,长按自动拨号")
-            wc.clickCall()
-        } else {
-            IslandPhase.callIntent = false
-            panel?.setCallEnded(true); dock?.setTextMode(true)
-            RunLog.i("唤醒", "激活自动通话关着,进文字态手动点通话")
-            SendQueue.kick("text-mode-wake")
+        // 长按只开页:拨号只认亲手/开关。陈旧inCallNow不许设意图绕开关
+        val autoCallOn = AppPrefs.autoCall(context)
+        val intentBefore = IslandPhase.callIntent
+        val wakeDecision = WakeCallPolicy.decide(
+            IslandState.inCallNow, intentBefore, autoCallOn)
+        RunLog.i("唤醒", "拨号判定=" + wakeDecision + " 自动通话开关=" +
+            (if (autoCallOn) "开" else "关") + " 本地通话=" + IslandState.inCallNow +
+            " 意图(唤醒前)=" + intentBefore)
+        when (wakeDecision) {
+            WakeCallPolicy.Decision.RESUME ->
+                RunLog.i("唤醒", "回页面，通话意图还在，不重拨")
+            WakeCallPolicy.Decision.AUTO_DIAL -> {
+                RunLog.i("唤醒", "激活自动通话开着,长按自动拨号")
+                wc.clickCall(CallSource.AUTO_SWITCH)
+            }
+            WakeCallPolicy.Decision.TEXT_STALE -> {
+                IslandPhase.callIntent = false
+                RunLog.i("唤醒", "本地说在通话但没显式意图,不擅自重拨,心跳核实中")
+            }
+            WakeCallPolicy.Decision.TEXT -> {
+                IslandPhase.callIntent = false
+                panel?.setCallEnded(true); dock?.setTextMode(true)
+                RunLog.i("唤醒", "激活自动通话关着,进文字态手动点通话")
+                SendQueue.kick("text-mode-wake")
+            }
         }
         IslandState.callPriority = true
         IslandState.callPriorityAt = System.currentTimeMillis()

@@ -189,7 +189,7 @@ class WebCapsule private constructor(c: Context) {
                         
                         System.currentTimeMillis() - sp.getLong("at", 0) < 600_000) {
                         RunLog.i("通话", "进程被杀后拉回,通话意图还在,自动重拨")
-                        main.postDelayed({ if (!IslandState.inCallNow) clickCall() }, 3000)
+                        main.postDelayed({ if (!IslandState.inCallNow) clickCall(CallSource.PROCESS_RESTORE) }, 3000)
                     }
                 } catch (ignored: Exception) {}
                 // 送达队列接上这个 WebView（集成）：旧 sendToOfficial 已删，
@@ -999,7 +999,12 @@ class WebCapsule private constructor(c: Context) {
     }
 
     /** 长按/点岛回页：要通话。已经在拨就只拉回前台，绝不再点（洞三）。 */
-    fun clickCall() {
+    fun clickCall(source: CallSource) {
+        // 自动来源纵深防御:开关关着一律拒绝,不清挂断终态/判死闩
+        if (!WakeCallPolicy.autoSourceAllowed(source, AppPrefs.autoCall(ctx))) {
+            RunLog.i("通话", "自动通话关着,拒绝自动拨号 | 来源=" + source)
+            return
+        }
         userEndedCall = false; zombieRedials = 0; deadLatchAt = 0L   // 亲手要通话,解除挂断终态与判死闩
         if (LockGate.blocked(ctx, "clickCall")) return
         lateHangUntil = 0L   // 用户又要通话了，上一轮的迟到挂断盯防作废

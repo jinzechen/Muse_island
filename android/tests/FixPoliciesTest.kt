@@ -104,6 +104,20 @@ fun main() {
     }
     check("堆高随输入实测走不写死",
         PanelFlow.stackHeightDp(78, false) - PanelFlow.stackHeightDp(52, false) == 26)
+    // 长按不许擅自通话：陈旧inCallNow不绕开关
+    check("开关关不在通话进文字态",
+        WakeCallPolicy.decide(false, false, false) == WakeCallPolicy.Decision.TEXT)
+    check("开关关陈旧在通话不拨",
+        WakeCallPolicy.decide(true, false, false) == WakeCallPolicy.Decision.TEXT_STALE)
+    check("开关开不在通话自动拨",
+        WakeCallPolicy.decide(false, false, true) == WakeCallPolicy.Decision.AUTO_DIAL)
+    check("真通话意图在回页恢复",
+        WakeCallPolicy.decide(true, true, false) == WakeCallPolicy.Decision.RESUME)
+    check("僵尸重拨陈旧状态不算意图",
+        !WakeCallPolicy.canZombieRedial(true, false, false, 0))
+    check("自动来源开关关被拒亲手放行",
+        !WakeCallPolicy.autoSourceAllowed(CallSource.AUTO_SWITCH, false) &&
+        WakeCallPolicy.autoSourceAllowed(CallSource.MANUAL_REDIAL, false))
     println("FixPoliciesTest checks=$checks failures=$failures")
     if (failures > 0) kotlin.system.exitProcess(1)
 }
