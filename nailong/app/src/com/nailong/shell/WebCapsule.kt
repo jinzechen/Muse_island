@@ -459,9 +459,45 @@ class WebCapsule private constructor(c: Context) {
 
     private var audioWatchdog: Runnable? = null
     private var audioWatchdogUntil = 0L
+    @Volatile private var idleCommModeSince = 0L
+    /**
+     * s276 音频模式看门狗（轮询每轮调）：无通话/无拨号意图时模式还
+     * 残留 MODE_IN_COMMUNICATION 超过 5 秒，且别家没在录音（别家
+     * VoIP 在录绝不碰），判定自家残留：停页面轨+复位 MODE_NORMAL。
+     * 真电话 MODE_IN_CALL / telecom 通话中 releaseAudioChannel 内有闸。
+     */
+    fun checkIdleAudioMode() {
+        try {
+            if (FocusNotif.inCallNow || callActive() || NailongPhase.callIntent) {
+                idleCommModeSince = 0L; return
+            }
+            val am = ctx.getSystemService(Context.AUDIO_SERVICE)
+                as android.media.AudioManager
+            if (am.mode != android.media.AudioManager.MODE_IN_COMMUNICATION) {
+                idleCommModeSince = 0L; return
+            }
+            val otherRec = am.activeRecordingConfigurations.any {
+                try {
+                    it.javaClass.getMethod("getClientUid").invoke(it) as Int !=
+                        android.os.Process.myUid()
+                } catch (e: Exception) { false }
+            }
+            if (otherRec) { idleCommModeSince = 0L; return }
+            val now = System.currentTimeMillis()
+            if (idleCommModeSince == 0L) { idleCommModeSince = now; return }
+            if (now - idleCommModeSince >= 5_000) {
+                idleCommModeSince = 0L
+                RunLog.w("通话", "音频模式看门狗：无通话残留通信模式超5秒，释放页面麦并复位")
+                releasePageMicIfNoCall("模式看门狗")
+            }
+        } catch (e: Exception) { Log.w(TAG, "idle audio mode", e) }
+    }
+
     /** s113所有权:只有本进程真在通话/拨号/刚挂断收尾期才掰模式;
-     *  闲置时别的VoIP(微信/QQ)通信态绝不碰。watchdog到期自停,不常驻。 */
+     *  闲置时别的VoIP(微信/QQ)通信态绝不碰。watchdog到期自停,不常驻。
+     *  s276 补闲置残留看门狗（checkIdleAudioMode，别家在录不碰）。 */
     private fun maintainAudioMode() {
+        checkIdleAudioMode()
         val active = FocusNotif.inCallNow || callActive() || NailongPhase.callIntent
         VolumeKeys.callActive = active; if (active) VolumeKeys.ensureAudible(ctx)
         if (active) audioWatchdogUntil = System.currentTimeMillis() + 15_000
@@ -2496,11 +2532,24 @@ class WebCapsule private constructor(c: Context) {
      * 读到的已经是新状态，会把对错记到别人头上。结果只认 ok=1。
      */
     @Volatile private var micYieldState: Boolean? = null
-    /** 键盘起落让麦：只在真通话时动页面麦轨，没通话什么都不做。 */
+    /** 真通话/拨号中才许接回页面麦（s276 闸门，注释以前写了方法体没实现）。 */
+    private fun callLiveForMic(): Boolean =
+        FocusNotif.inCallNow || NailongPhase.callIntent || callActive()
+
+    /**
+     * 键盘起落让麦（s276 修 23:24 无通话造麦）：
+     * - 让行（keyboardUp=true）：每次都真停全部页面音轨，不去重——
+     *   轨可能在让行后被重新造出，去重早退会把轨留下静音输入法。
+     * - 接回（keyboardUp=false）：只在真通话/拨号意图时 getUserMedia；
+     *   无通话绝不造麦，改为停残留轨+清让行旗+复位音频模式。
+     */
     fun micYieldForKeyboard(keyboardUp: Boolean) {
-        // s153:三调用方(会话键盘态/守护IME监听/录音回调)同态去重,
-        // 文字态无轨JS回no-tracks不置旗,reclaim不再造麦搅键盘
-        if (micYieldState == keyboardUp) return
+        if (!keyboardUp && !callLiveForMic()) {
+            releasePageMicIfNoCall("键盘落下无通话")
+            return
+        }
+        // 接回同态去重防反复gUM；让行不去重，每次真停并校验
+        if (!keyboardUp && micYieldState == false) return
         micYieldState = keyboardUp
         main.post {
             val wv = web ?: return@post
@@ -2509,10 +2558,38 @@ class WebCapsule private constructor(c: Context) {
                     CallJs.micYieldJs(keyboardUp, NailongPhase.holdOn, NailongPhase.micMuted)) { v ->
                     val r = jsString(v)
                     RunLog.i("键盘", "页面麦" + (if (keyboardUp) "让给输入法" else "接回") +
-                        " 结果 " + r.take(200))
+                        " 结果 " + r.take(200) + " 通话=" + FocusNotif.inCallNow)
                     if (!r.contains("ok=1") && n < 2) main.postDelayed({ once(n + 1) }, 600)
                     else if (!r.contains("ok=1"))
                         RunLog.w("键盘", "页面麦让行/接回三次没成,明说不装: " + r.take(200))
+                    if (keyboardUp && r.contains("ok=1")) releaseAudioChannel("让麦后放声道")
+                }
+            }
+            once(0)
+        }
+    }
+
+    /**
+     * s276 无通话释放页面麦：面板隐藏/键盘落下/通话结束收尾/模式
+     * 看门狗共用。真通话直接返回不误停；无通话停全部音轨、清让行
+     * 旗、音频模式复位 MODE_NORMAL，音量键归媒体/扬声器。
+     */
+    fun releasePageMicIfNoCall(why: String) {
+        if (callLiveForMic()) {
+            RunLog.i("通话", "释放页面麦被拦(" + why + ")：真通话/拨号中，不误停")
+            return
+        }
+        micYieldState = true
+        main.post {
+            if (callLiveForMic()) return@post   // 排队期间拨了号，不误停
+            val wv = web
+            if (wv == null) { releaseAudioChannel(why); return@post }
+            fun once(n: Int) {
+                wv.evaluateJavascript(CallJs.STOP_PAGE_MIC_JS) { v ->
+                    val r = jsString(v)
+                    RunLog.i("通话", "无通话释放页面麦(" + why + ") 结果 " + r.take(200))
+                    if (!r.contains("ok=1") && n < 2) main.postDelayed({ once(n + 1) }, 600)
+                    else releaseAudioChannel(why)
                 }
             }
             once(0)

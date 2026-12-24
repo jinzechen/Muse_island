@@ -446,10 +446,14 @@ class NailongSession(ctx: Context) : VoiceInteractionSession(ctx) {
                 dock?.visibility = if (sessionKeyboardUp) View.GONE else View.VISIBLE
             if (kbStable && kb != keyboardUp) {
                 keyboardUp = kb
+                // s276:键盘落下无通话不恢复通话麦,只释放残留(23:24造麦源头)
+                val callLive = FocusNotif.inCallNow || NailongPhase.callIntent
                 RunLog.i("键盘", if (kb) "键盘起来 ime=" + ime + "px，坞/能量条/底带让开，通话麦让给输入法"
+                    else if (!callLive) "键盘落下，无通话不恢复通话麦，释放残留"
                     else if (inWeb) "键盘落下，网页态只留网页，通话麦恢复"
                     else "键盘落下，坞回来，通话麦恢复")
-                WebCapsule.get(context).micYieldForKeyboard(kb)
+                if (kb || callLive) WebCapsule.get(context).micYieldForKeyboard(kb)
+                else WebCapsule.get(context).releasePageMicIfNoCall("键盘落下无通话")
             } else if (kb && lastAppliedIme > dp(80) &&
                 kotlin.math.abs(ime - lastAppliedIme) < dp(56)) {
                 // s70 帧证：候选条起落 ime 抖约一候选条高，面板/坞跟着跳。
@@ -1577,6 +1581,9 @@ class NailongSession(ctx: Context) : VoiceInteractionSession(ctx) {
             " 意图=" + NailongPhase.callIntent + " 界面状态=" + Surface.current +
             " 层数=" + (outer?.childCount ?: 0) + " " + AssistCapture.describe())
         if (!FocusNotif.inCallNow && !NailongPhase.callIntent) {
+            // s276:面板隐藏无通话停页面全部音轨并复位模式,不占声道
+            try { WebCapsule.get(context).releasePageMicIfNoCall("面板隐藏无通话") }
+            catch (ignored: Exception) {}
             try {
                 val ctx = context
                 val i = Intent(ctx, ShellService::class.java).setAction(ShellService.ACTION_START)

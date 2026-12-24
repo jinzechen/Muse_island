@@ -451,7 +451,37 @@ class WebCapsule private constructor(c: Context) {
     private var audioWatchdogUntil = 0L
     /** s113所有权:只有本进程真在通话/拨号/刚挂断收尾期才掰模式;
      *  闲置时别的VoIP(微信/QQ)通信态绝不碰。watchdog到期自停,不常驻。 */
+    @Volatile private var idleCommModeSince = 0L
+    /** s276 模式看门狗:无通话残留通信模式超5秒且别家没在录,释放复位。 */
+    fun checkIdleAudioMode() {
+        try {
+            if (IslandState.inCallNow || callActive() || IslandPhase.callIntent) {
+                idleCommModeSince = 0L; return
+            }
+            val am = ctx.getSystemService(Context.AUDIO_SERVICE)
+                as android.media.AudioManager
+            if (am.mode != android.media.AudioManager.MODE_IN_COMMUNICATION) {
+                idleCommModeSince = 0L; return
+            }
+            val otherRec = am.activeRecordingConfigurations.any {
+                try {
+                    it.javaClass.getMethod("getClientUid").invoke(it) as Int !=
+                        android.os.Process.myUid()
+                } catch (e: Exception) { false }
+            }
+            if (otherRec) { idleCommModeSince = 0L; return }
+            val now = System.currentTimeMillis()
+            if (idleCommModeSince == 0L) { idleCommModeSince = now; return }
+            if (now - idleCommModeSince >= 5_000) {
+                idleCommModeSince = 0L
+                RunLog.w("通话", "音频模式看门狗：无通话残留通信模式超5秒，释放页面麦并复位")
+                releasePageMicIfNoCall("模式看门狗")
+            }
+        } catch (e: Exception) { Log.w(TAG, "idle audio mode", e) }
+    }
+
     private fun maintainAudioMode() {
+        checkIdleAudioMode()
         val active = IslandState.inCallNow || callActive() || IslandPhase.callIntent
         VolumeKeys.callActive = active; if (active) VolumeKeys.ensureAudible(ctx)
         if (active) audioWatchdogUntil = System.currentTimeMillis() + 15_000
@@ -2297,11 +2327,16 @@ class WebCapsule private constructor(c: Context) {
      */
     /** 键盘起落让麦：只在真通话时动页面麦轨，没通话什么都不做。 */
     @Volatile private var micYieldState: Boolean? = null
+    private fun callLiveForMic(): Boolean =
+        IslandState.inCallNow || IslandPhase.callIntent || callActive()
+
+    /** s276:让行每次真停不去重;接回只在真通话/拨号,无通话释放残留不造麦。 */
     fun micYieldForKeyboard(keyboardUp: Boolean) {
-        // 三调用方同态去重,文字态无轨不造麦搅键盘
-        if (micYieldState == keyboardUp) return
+        if (!keyboardUp && !callLiveForMic()) {
+            releasePageMicIfNoCall("键盘落下无通话"); return
+        }
+        if (!keyboardUp && micYieldState == false) return
         micYieldState = keyboardUp
-        // s113僵尸轨也停:不在通话也执行,页面没麦轨时JS回ok=1 no-tracks
         main.post {
             val wv = web ?: return@post
             fun once(n: Int) {
@@ -2309,10 +2344,31 @@ class WebCapsule private constructor(c: Context) {
                     CallJs.micYieldJs(keyboardUp, IslandPhase.holdOn, IslandPhase.micMuted)) { v ->
                     val r = jsString(v)
                     RunLog.i("键盘", "页面麦" + (if (keyboardUp) "让给输入法" else "接回") +
-                        " 结果 " + r.take(200))
+                        " 结果 " + r.take(200) + " 通话=" + IslandState.inCallNow)
                     if (!r.contains("ok=1") && n < 2) main.postDelayed({ once(n + 1) }, 600)
                     else if (!r.contains("ok=1"))
                         RunLog.w("键盘", "页面麦让行/接回三次没成,明说不装: " + r.take(200))
+                    if (keyboardUp && r.contains("ok=1")) releaseAudioChannel("让麦后放声道")
+                }
+            }
+            once(0)
+        }
+    }
+
+    /** s276 无通话释放页面麦:停全部音轨+清让行旗+复位模式,真通话不误停。 */
+    fun releasePageMicIfNoCall(why: String) {
+        if (callLiveForMic()) return
+        micYieldState = true
+        main.post {
+            if (callLiveForMic()) return@post
+            val wv = web
+            if (wv == null) { releaseAudioChannel(why); return@post }
+            fun once(n: Int) {
+                wv.evaluateJavascript(CallJs.STOP_PAGE_MIC_JS) { v ->
+                    val r = jsString(v)
+                    RunLog.i("通话", "无通话释放页面麦(" + why + ") 结果 " + r.take(200))
+                    if (!r.contains("ok=1") && n < 2) main.postDelayed({ once(n + 1) }, 600)
+                    else releaseAudioChannel(why)
                 }
             }
             once(0)

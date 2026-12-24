@@ -32,4 +32,18 @@ object AppPrefs {
                 .edit().putLong(KEY_ASSISTANT_YIELD_UNTIL, until).apply()
         } catch (e: Exception) {}
     }
+
+    // s276 用户暂停被动监听持久化：以前只在进程内静态字段，进程一死
+    // 就丢，补启动把守护录音拉回来（2026-12-24 23:39 实锤）。
+    private const val KEY_USER_PAUSED = "user_paused_guard"
+    fun userPaused(ctx: Context): Boolean = try {
+        ctx.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .getBoolean(KEY_USER_PAUSED, false)
+    } catch (e: Exception) { false }
+    fun setUserPaused(ctx: Context, paused: Boolean) {
+        try {
+            ctx.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                .edit().putBoolean(KEY_USER_PAUSED, paused).apply()
+        } catch (e: Exception) {}
+    }
 }

@@ -89,6 +89,8 @@ class ShellService : Service() {
     override fun onCreate() {
         super.onCreate() // App不带TTS合成,独立奶龙TTS另一条线
         RunLog.init(this)   // 幂等：Application 已经起过，这里是保险
+        userPaused = AppPrefs.userPaused(this)   // s276 暂停持久化，进程重启不丢
+        paused = userPaused
         RunLog.i("系统", "守护服务起来了，常驻网页壳和录音守护跟着起")
         FocusNotif.callPriority = false
         voice = VoiceSession(this)
@@ -130,9 +132,13 @@ class ShellService : Service() {
                     if (ImeWatch.anyImeWindow || otherRec) {
                         RunLog.i("键盘", "恢复防抖复查:输入法/他人录音还在,不抢麦")
                     } else {
-                        WebCapsule.get(this).micYieldForKeyboard(false)
-                        if (!userPaused && hasRecordPermission() && !FocusNotif.inCallNow) {
-                            recorder?.start(); RunLog.i("键盘", "键盘落下防抖过,守护录音恢复,通话麦接回")
+                        // s276:无通话绝不接回通话麦(23:24造麦源头),只释放残留
+                        if (FocusNotif.inCallNow || NailongPhase.callIntent)
+                            WebCapsule.get(this).micYieldForKeyboard(false)
+                        else WebCapsule.get(this).releasePageMicIfNoCall("键盘落下无通话")
+                        if (KeepAlive.isEnabled(this) && !userPaused && !paused &&
+                            hasRecordPermission() && !FocusNotif.inCallNow) {
+                            recorder?.start(); RunLog.i("键盘", "键盘落下防抖过,守护录音恢复")
                         }
                     }
                 }
@@ -248,7 +254,9 @@ class ShellService : Service() {
         val action = intent?.action ?: ACTION_START
         if (ACTION_STOP == action) {
             KeepAlive.setEnabled(this, false)
+            userPaused = true; paused = true; AppPrefs.setUserPaused(this, true)
             recorder?.stop()
+            WebCapsule.get(this).releasePageMicIfNoCall("用户停止守护")
             voice?.endCall()
             publish(running = false)
             stopForeground(STOP_FOREGROUND_REMOVE)
@@ -256,9 +264,13 @@ class ShellService : Service() {
             return START_NOT_STICKY
         }
         when (action) {
-            ACTION_PAUSE -> { paused = true; userPaused = true; recorder?.stop()
-                RunLog.i("按钮", "你暂停了录音守护，我不会偷偷恢复") }
+            ACTION_PAUSE -> { paused = true; userPaused = true
+                AppPrefs.setUserPaused(this, true); recorder?.stop()
+                WebCapsule.get(this).releasePageMicIfNoCall("用户暂停被动监听")
+                RunLog.i("按钮", "你暂停了录音守护，我不会偷偷恢复（已持久化）") }
             ACTION_RESUME -> { userPaused = false; paused = false
+                AppPrefs.setUserPaused(this, false)
+                KeepAlive.setEnabled(this, true)
                 RunLog.i("按钮", "你恢复了录音守护")
                 if (hasRecordPermission() && !FocusNotif.inCallNow) recorder?.start() }
             ACTION_MIC_OFF -> { recorder?.stop(); RunLog.i("系统", "麦克风让出去了，守护录音先停") }
@@ -283,10 +295,14 @@ class ShellService : Service() {
               }
             }
             else -> {
-                // 用户明确暂停过录音,守护重启也不许偷偷恢复
+                // s276:暂停读持久化,守护开关关着不许补启动录音
+                userPaused = AppPrefs.userPaused(this)
                 paused = userPaused
-                // 通话中守护重启也不开录音抢麦，通话结束的 ACTION_START 会再来
-                if (!userPaused && hasRecordPermission() && !FocusNotif.inCallNow) recorder?.start()
+                if (KeepAlive.isEnabled(this) && !userPaused &&
+                    hasRecordPermission() && !FocusNotif.inCallNow) recorder?.start()
+                else if (!KeepAlive.isEnabled(this) || userPaused)
+                    RunLog.i("系统", "守护开关/暂停闸关着，不补启动录音 | guard=" +
+                        KeepAlive.isEnabled(this) + " paused=" + userPaused)
             }
         }
         // 只留圆形自绘岛：前台服务用普通通知，旧超级岛通知取消掉
@@ -460,6 +476,11 @@ class ShellService : Service() {
             RunLog.i("通话", "通话结束，守护录音 " +
                 CallAudioGuard.RELOAD_DELAY_MS + "ms 后恢复（通话保护）")
             scheduleCallAudioReload("通话结束", 0)
+            // s276:通话结束收尾释放页面麦,防残留通信模式占声道
+            handler.postDelayed({
+                if (!FocusNotif.inCallNow && !NailongPhase.callIntent)
+                    WebCapsule.get(this).releasePageMicIfNoCall("通话结束收尾")
+            }, 2_000)
         }
         publish()
     }
@@ -479,7 +500,7 @@ class ShellService : Service() {
             } catch (e: Exception) { false }
             val (verdict, reason) = CallAudioGuard.reloadVerdict(attempt,
                 inCall = FocusNotif.inCallNow, callIntent = NailongPhase.callIntent,
-                userPaused = userPaused || paused,
+                userPaused = userPaused || paused || !KeepAlive.isEnabled(this),
                 hasPermission = hasRecordPermission(),
                 imeUp = ImeWatch.anyImeWindow, otherRecording = otherRec)
             when (verdict) {
@@ -501,7 +522,10 @@ class ShellService : Service() {
     /** 状态 tick 兜底对账：不在通话、没暂停、有权限、输入法不在、
      *  别人没在录、守护录音却没跑——补启动。漏发恢复发送不再假死。 */
     private fun callAudioReconcile() {
+        WebCapsule.get(this).checkIdleAudioMode()   // s276 模式看门狗兜底
         if (FocusNotif.inCallNow || NailongPhase.callIntent) return
+        // s276:guard_enabled=false/持久暂停时补启动绝不拉起录音
+        if (!KeepAlive.isEnabled(this) || AppPrefs.userPaused(this)) return
         if (userPaused || paused || !hasRecordPermission()) return
         if (recorder?.isRunning() == true) return
         if (ImeWatch.anyImeWindow) return

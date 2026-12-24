@@ -433,7 +433,8 @@ __lvlLog('bridge installed interval=33ms');
 (function(){
  try{
   if($yieldMic){
-   if(window.__nlMicYielded)return 'ok=1 already-yielded';
+   // s276:不许already-yielded早退。让行后页面轨可能被重新造出,
+   // 每次让行都真停全部轨并校验liveLeft,去重只会把轨留下来静音输入法。
    var pcs=(window.__nlPcs||[]).slice();
    if(window.__nlPc&&pcs.indexOf(window.__nlPc)<0)pcs.push(window.__nlPc);
    var senders=[];
@@ -447,8 +448,9 @@ __lvlLog('bridge installed interval=33ms');
    senders.forEach(function(sn){add(sn.track);});
    (window.__nlMicTracks||[]).forEach(add);
    if(window.__nlMicStream)window.__nlMicStream.getAudioTracks().forEach(add);
-   // s153:没通话没麦轨不置旗,落下reclaim不许凭空gUM造麦搅键盘
-   if(!senders.length&&!tracks.length)return 'ok=1 no-tracks';
+   // s276:没轨也置让行旗,挡住官网在输入法在场时凭空gUM造麦;
+   // 落下接回由原生通话闸决定,无通话走STOP_PAGE_MIC清旗不造麦。
+   if(!senders.length&&!tracks.length){window.__nlMicYielded=1;return 'ok=1 no-tracks yielded';}
    senders.forEach(function(sn){try{sn.replaceTrack(null);}catch(e){}});
    var stopped=0;tracks.forEach(function(t){try{t.stop();stopped++;}catch(e){}});
    if(window.__nlMicSrc){try{window.__nlMicSrc.disconnect();}catch(e){}}
@@ -471,6 +473,37 @@ __lvlLog('bridge installed interval=33ms');
    if(window.__nlEnsureMicAn)window.__nlEnsureMicAn('keyboard-yield-resume');
   }).catch(function(e){window.__nlMicResumeErr='resume-failed '+e;});
   return 'ok=1 resuming';
+ }catch(e){return 'ok=0 err '+e;}
+})()
+"""
+
+    /**
+     * s276 无通话释放页面麦：停全部音轨、断 sender、清让行旗，
+     * 绝不 getUserMedia。键盘落下/面板隐藏/模式看门狗在无通话时走这里，
+     * 不再走 micYieldJs(false) 的接回路（那是 23:24 无通话造麦源头）。
+     */
+    const val STOP_PAGE_MIC_JS = """
+(function(){
+ try{
+  var pcs=(window.__nlPcs||[]).slice();
+  if(window.__nlPc&&pcs.indexOf(window.__nlPc)<0)pcs.push(window.__nlPc);
+  var senders=[];
+  pcs.forEach(function(pc){try{(pc.getSenders?pc.getSenders():[]).forEach(function(sn){
+    if(sn.track&&sn.track.kind==='audio')senders.push(sn);});}catch(e){}});
+  var seen={},tracks=[];
+  var add=function(t){if(t&&t.kind==='audio'&&!seen[t.id]){seen[t.id]=1;tracks.push(t);}};
+  senders.forEach(function(sn){add(sn.track);});
+  (window.__nlMicTracks||[]).forEach(add);
+  if(window.__nlMicStream)window.__nlMicStream.getAudioTracks().forEach(add);
+  senders.forEach(function(sn){try{sn.replaceTrack(null);}catch(e){}});
+  var stopped=0;tracks.forEach(function(t){try{t.stop();stopped++;}catch(e){}});
+  if(window.__nlMicSrc){try{window.__nlMicSrc.disconnect();}catch(e){}}
+  window.__nlMicAn=null;window.__nlMicSrc=null;window.__nlMicAnTrackId='';
+  window.__nlMicTracks=[];window.__nlMicStream=null;
+  window.__nlMicYielded=0;window.__nlYieldSenders=[];
+  var liveLeft=tracks.filter(function(t){return t.readyState==='live';}).length;
+  return 'ok='+(liveLeft?0:1)+' stopped-page-mic senders='+senders.length
+   +' stopped='+stopped+' liveLeft='+liveLeft;
  }catch(e){return 'ok=0 err '+e;}
 })()
 """

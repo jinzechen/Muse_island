@@ -423,6 +423,31 @@ __lvlLog('bridge installed interval=33ms');
 })()
 """
 
+    /**
+     * s276 无通话释放页面麦：停全部音轨、断 sender、清让行旗，
+     * 绝不 getUserMedia。键盘落下/面板隐藏/模式看门狗在无通话时走这里，
+     * 不再走 micYieldJs(false) 的接回路（那是 23:24 无通话造麦源头）。
+     */
+    const val STOP_PAGE_MIC_JS = """
+(function(){
+ try{
+  var pcs=window.__miPcs||[];var senders=[];var tracks=[];var seen={};
+  var add=function(t){if(t&&t.kind==='audio'&&!seen[t.id]){seen[t.id]=1;tracks.push(t);}};
+  pcs.forEach(function(pc){try{(pc.getSenders?pc.getSenders():[]).forEach(function(sn){if(sn&&sn.track){senders.push(sn);add(sn.track);}});}catch(e){}});
+  (window.__miMicTracks||[]).forEach(add);
+  if(window.__miMicStream)window.__miMicStream.getAudioTracks().forEach(add);
+  senders.forEach(function(sn){try{sn.replaceTrack(null);}catch(e){}});
+  var stopped=0;tracks.forEach(function(t){try{t.stop();stopped++;}catch(e){}});
+  if(window.__miMicSrc){try{window.__miMicSrc.disconnect();}catch(e){}}
+  window.__miMicAn=null;window.__miMicSrc=null;window.__miMicAnTrackId='';
+  window.__miMicTracks=[];window.__miMicStream=null;
+  window.__nlMicYielded=0;window.__nlYieldSenders=[];
+  var liveLeft=tracks.filter(function(t){return t.readyState==='live';}).length;
+  return 'ok='+(liveLeft?0:1)+' stopped-page-mic senders='+senders.length+' stopped='+stopped+' liveLeft='+liveLeft;
+ }catch(e){return 'ok=0 err '+e;}
+})()
+"""
+
     /** 通话收尾：下行增益和暂停旗子复位，下一通不许继承上一通的静音。 */
     const val RESET_DOWN_JS =
         "try{window.__miHoldDown=0;if(window.__miDownGain)window.__miDownGain.gain.value=1;}catch(e){}"
@@ -451,7 +476,7 @@ __lvlLog('bridge installed interval=33ms');
    senders.forEach(function(sn){add(sn.track);});
    (window.__miMicTracks||[]).forEach(add);
    if(window.__miMicStream)window.__miMicStream.getAudioTracks().forEach(add);
-   if(!senders.length&&!tracks.length)return 'ok=1 no-tracks';
+   if(!senders.length&&!tracks.length){window.__nlMicYielded=1;return 'ok=1 no-tracks yielded';}
    senders.forEach(function(sn){try{sn.replaceTrack(null);}catch(e){}});
    var stopped=0;tracks.forEach(function(t){try{t.stop();stopped++;}catch(e){}});
    if(window.__miMicSrc){try{window.__miMicSrc.disconnect();}catch(e){}}
